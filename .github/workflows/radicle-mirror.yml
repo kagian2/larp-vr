@@ -1,0 +1,120 @@
+name: Radicle P2P Mirror
+
+on:
+  push:
+    branches:
+      - main
+      - amd-test
+      - linux-test
+      - stock-original
+    tags:
+      - 'v*'
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: radicle-mirror
+  cancel-in-progress: true
+
+jobs:
+  mirror:
+    if: github.repository == 'larpcity/larp'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RAD_PASSPHRASE: ''
+      RAD_RID: 'rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn'
+      IRIS_SEED: 'z6MkrLMMsiPWUcNPHcRajuMi9mDfYckSoJyPwwnknocNYPm7@iris.radicle.network:8776'
+      ROSA_SEED: 'z6Mkmqogy2qEM2ummccUthFEaaHvyYmYBYh3dbe9W4ebScxo@rosa.radicle.network:8776'
+      KEDR_SEED: 'z6Mkjk1xajPjNpC2KaEQunehqb14g5S7PW4rHFuffBC5ZtBG@185.60.46.239:8776'
+      LIW_SEED: 'z6MktgSGn4zhntWsRYW9FNCTQ3qGJwEfd9WAuL9ZGVZfU81Z@radicle.liw.fi:8776'
+      BRAVO_SEED: 'z6MkwVcgj6s24Uzca2SrC7j5LP9RNgECGUk545SF4xcBvA22@bravo.seed.edwardh.dev:8776'
+    steps:
+      - name: Install Radicle CLI
+        run: |
+          curl -sSfL https://radicle.dev/install | sh
+          echo "$HOME/.radicle/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Radicle storage
+        uses: actions/cache@v4
+        with:
+          path: ~/.radicle/storage
+          key: radicle-storage-${{ env.RAD_RID }}-${{ github.sha }}
+          restore-keys: |
+            radicle-storage-${{ env.RAD_RID }}-
+
+      - name: Configure Radicle identity and seeds
+        env:
+          RAD_PRIVATE_KEY: ${{ secrets.RAD_PRIVATE_KEY }}
+          RAD_PUBLIC_KEY: ${{ secrets.RAD_PUBLIC_KEY }}
+          RAD_CONFIG_JSON: ${{ secrets.RAD_CONFIG_JSON }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.radicle/keys"
+          chmod 700 "$HOME/.radicle/keys"
+          printf '%s' "$RAD_PRIVATE_KEY" > "$HOME/.radicle/keys/radicle"
+          printf '%s' "$RAD_PUBLIC_KEY" > "$HOME/.radicle/keys/radicle.pub"
+          printf '%s' "$RAD_CONFIG_JSON" | jq \
+            --arg iris "$IRIS_SEED" \
+            --arg rosa "$ROSA_SEED" \
+            --arg kedr "$KEDR_SEED" \
+            --arg liw "$LIW_SEED" \
+            --arg bravo "$BRAVO_SEED" '
+            .preferredSeeds = [$kedr, $iris, $rosa, $liw, $bravo]
+            | .node.connect = ((.node.connect // []) + [$kedr, $iris, $rosa, $liw, $bravo] | unique)
+            | .node.limits.fetchTimeout = 180
+          ' > "$HOME/.radicle/config.json"
+          chmod 600 "$HOME/.radicle/keys/radicle"
+          chmod 644 "$HOME/.radicle/keys/radicle.pub" "$HOME/.radicle/config.json"
+          rad self
+
+      - name: Mirror branches and tags to Radicle
+        run: |
+          set -euo pipefail
+          rad node start
+          sleep 3
+
+          for peer in "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"; do
+            rad node connect "$peer" --timeout 15sec || true
+          done
+          sleep 3
+          rad node status
+
+          if [ -d "$HOME/.radicle/storage/z2nvNqdyYH5xcH1zYiBKDdUS7C2cn" ]; then
+            rad checkout "$RAD_RID" --no-confirm || true
+            cd larp
+          else
+            cloned=0
+            for peer in "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"; do
+              nid="${peer%%@*}"
+              if rad clone "$RAD_RID" larp --seed "$nid" --timeout 180sec; then
+                cloned=1
+                break
+              fi
+            done
+            if [ "$cloned" -ne 1 ]; then
+              echo "::error::Failed to clone $RAD_RID from any configured seed."
+              exit 1
+            fi
+            cd larp
+          fi
+
+          git remote remove github 2>/dev/null || true
+          git remote add github "https://github.com/${{ github.repository }}.git"
+          git fetch github main amd-test linux-test stock-original --tags
+
+          git push rad \
+            refs/remotes/github/main:refs/heads/main \
+            refs/remotes/github/amd-test:refs/heads/amd-test \
+            refs/remotes/github/linux-test:refs/heads/linux-test \
+            refs/remotes/github/stock-original:refs/heads/stock-original \
+            --tags --force
+
+          rad sync --announce --timeout 60sec
+          sleep 5
+          rad sync status
+          rad node stop || true

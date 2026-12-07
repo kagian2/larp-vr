@@ -1,0 +1,101 @@
+name: Mirror to Codeberg
+
+on:
+  push:
+    branches: [main, amd-test, linux-test]
+    tags: ['v*']
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mirror-git:
+    name: Mirror branches & tags to Codeberg
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push branches & tags to Codeberg (skips if CODEBERG_TOKEN not set)
+        env:
+          CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
+          MIRROR2_URL: ${{ secrets.MIRROR2_URL }}
+          MIRROR2_TOKEN: ${{ secrets.MIRROR2_TOKEN }}
+        run: |
+          if [ -z "$CODEBERG_TOKEN" ]; then
+            echo "CODEBERG_TOKEN secret not configured yet; skipping Codeberg git mirror."
+          else
+            git remote add codeberg "https://gamingwithhomie:${CODEBERG_TOKEN}@codeberg.org/gamingwithhomie/larp.git"
+            git fetch origin main amd-test linux-test --tags || true
+            for b in main amd-test linux-test; do
+              if git show-ref --verify --quiet "refs/remotes/origin/$b"; then
+                git push codeberg "refs/remotes/origin/${b}:refs/heads/${b}" || true
+              fi
+            done
+            git push codeberg --tags || true
+          fi
+
+          if [ -n "$MIRROR2_URL" ] && [ -n "$MIRROR2_TOKEN" ]; then
+            CLEAN_URL="${MIRROR2_URL#https://}"
+            git remote add mirror2 "https://oauth2:${MIRROR2_TOKEN}@${CLEAN_URL}"
+            for b in main amd-test linux-test; do
+              if git show-ref --verify --quiet "refs/remotes/origin/$b"; then
+                git push mirror2 "refs/remotes/origin/${b}:refs/heads/${b}" || true
+              fi
+            done
+            git push mirror2 --tags || true
+          fi
+
+  mirror-release:
+    if: github.event_name == 'release'
+    needs: mirror-git
+    name: Mirror GitHub Release assets to Codeberg
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Mirror release notes & zip assets to Codeberg
+        env:
+          CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          NAME: ${{ github.event.release.name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          if [ -z "$CODEBERG_TOKEN" ]; then
+            echo "CODEBERG_TOKEN secret not configured yet; skipping release mirror."
+            exit 0
+          fi
+          mkdir -p /tmp/rel
+          gh release download "$TAG" -R "${{ github.repository }}" -D /tmp/rel
+          BODY=$(gh release view "$TAG" -R "${{ github.repository }}" --json body --jq '.body')
+
+          PAYLOAD=$(jq -n --arg tag "$TAG" --arg name "$NAME" --arg body "$BODY" --argjson pre "$PRERELEASE" \
+            '{tag_name: $tag, name: $name, body: $body, prerelease: $pre, draft: false}')
+
+          REL_ID=$(curl -sS -X POST \
+            -H "Authorization: token ${CODEBERG_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" \
+            "https://codeberg.org/api/v1/repos/gamingwithhomie/larp/releases" | jq -r '.id // empty')
+
+          if [ -z "$REL_ID" ]; then
+            REL_ID=$(curl -sS -H "Authorization: token ${CODEBERG_TOKEN}" \
+              "https://codeberg.org/api/v1/repos/gamingwithhomie/larp/releases/tags/${TAG}" | jq -r '.id // empty')
+          fi
+
+          if [ -n "$REL_ID" ]; then
+            for f in /tmp/rel/*; do
+              [ -f "$f" ] || continue
+              fname=$(basename "$f")
+              curl -sS -X POST \
+                -H "Authorization: token ${CODEBERG_TOKEN}" \
+                -F "attachment=@${f}" \
+                "https://codeberg.org/api/v1/repos/gamingwithhomie/larp/releases/${REL_ID}/assets?name=${fname}" >/dev/null
+              echo "Mirrored asset: $fname"
+            done
+          fi

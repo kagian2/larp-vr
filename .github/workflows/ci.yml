@@ -1,0 +1,173 @@
+name: CI
+
+on:
+  push:
+    branches: [main, amd-test, linux-test]
+  pull_request:
+    branches: [main, amd-test, linux-test]
+  merge_group:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Hygiene, LF Scripts & Binary Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check Linux shell scripts (pure LF and bash -n)
+        run: |
+          if [ -d linux ]; then
+            for f in linux/*.sh linux/*.env; do
+              [ -f "$f" ] || continue
+              if LC_ALL=C grep -q $'\r' "$f"; then
+                echo "::error file=$f::CRLF line endings found; linux/ scripts must be pure LF."
+                exit 1
+              fi
+              case "$f" in
+                *.sh) bash -n "$f" ;;
+              esac
+            done
+            echo "All linux/ scripts passed LF and bash -n checks."
+          fi
+
+      - name: Validate locales JSON files
+        run: |
+          if [ -d locales ]; then
+            python3 -c "
+          import glob, json, sys
+          ok = True
+          for p in sorted(glob.glob('locales/*.json')):
+              try:
+                  with open(p, 'r', encoding='utf-8') as f:
+                      json.load(f)
+              except Exception as e:
+                  print(f'::error file={p}::Invalid JSON: {e}')
+                  ok = False
+          if not ok:
+              sys.exit(1)
+          print('All locales/*.json files are valid JSON.')
+          "
+          fi
+
+      - name: Block committed binaries and archives in PRs
+        if: github.event_name == 'pull_request'
+        run: |
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          BAD=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" | grep -iE '\.(exe|dll|pdb|so|dylib|sys|scr|msi|cab|hta|vbs|com|pif|lnk|jar|zip|7z|rar|tar\.gz|iso|xvd)$' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Binary, installer, or archive files must not be committed to the repository:"
+            echo "$BAD"
+            exit 1
+          fi
+          echo "No forbidden binaries found in PR diff."
+
+      - name: Supply-chain and Trojan-Source security guard
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          BIDI = re.compile(r'[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]')
+          DROPPER = re.compile(
+              r'(?i)(-EncodedCommand|\bDownloadString\b|\bDownloadFile\b|\bInvoke-WebRequest\b|\bInvoke-RestMethod\b|\bURLDownloadToFile\b|\bcertutil\b|\bbitsadmin\b)'
+          )
+
+          errors = []
+          scan_roots = ('crates', 'apps', 'docs/launchers', 'linux', '.github')
+          for root in scan_roots:
+              if not os.path.exists(root):
+                  continue
+              for dirpath, _, filenames in os.walk(root):
+                  for fn in filenames:
+                      p = os.path.join(dirpath, fn).replace('\\', '/')
+                      try:
+                          with open(p, 'r', encoding='utf-8') as f:
+                              text = f.read()
+                      except (UnicodeDecodeError, OSError):
+                          continue
+                      if BIDI.search(text):
+                          errors.append(f'::error file={p}::Hidden bidirectional Unicode character (Trojan-Source) detected.')
+                      if p.startswith(('docs/launchers/', 'linux/')) or p.endswith('/build.rs') or p == 'build.rs':
+                          m = DROPPER.search(text)
+                          if m:
+                              errors.append(f'::error file={p}::Suspicious download/encoded-exec pattern detected: {m.group(0)}')
+
+          if errors:
+              for e in errors:
+                  print(e)
+              sys.exit(1)
+          print('Supply-chain and Trojan-Source security guard passed.')
+          PY
+
+  windows-build-test:
+    name: Windows Build & Tests
+    needs: hygiene
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect docs/locales-only PR (fast path)
+        id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
+          if [ -z "$NON_DOCS" ]; then
+            echo "Docs/locales-only PR detected — skipping full Rust release build."
+            echo "code_changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install stable Rust toolchain
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo test --workspace
+
+      - name: Verify PR #376 Windows PSO blob scoping test
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
+
+      - name: Check diagnostics feature build
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo check --workspace --features diagnostics
+
+      - name: Build release binary
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo build --release -p larp
+
+      - name: Upload PR test binary (7-day artifact, trusted authors only)
+        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: target/release/larp.exe
+          retention-days: 7
+          if-no-files-found: error

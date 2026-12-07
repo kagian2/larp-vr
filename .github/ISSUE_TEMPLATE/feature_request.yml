@@ -1,0 +1,32 @@
+name: Feature / QoL Request
+description: Suggest an improvement, setting, or quality-of-life feature.
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: What limitation or annoyance does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the option, env var, F10 menu row, or behavior you want (and whether it should be opt-in).
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Target Platform
+      options:
+        - All platforms
+        - Windows (NVIDIA)
+        - Windows (AMD)
+        - Linux / Proton / SteamOS
+    validations:
+      required: true

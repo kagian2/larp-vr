@@ -1,0 +1,32 @@
+name: Close Stale Needs-Logs Issues
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  stale-needs-logs:
+    name: Gently remind & close inactive needs-logs issues
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/stale@v9
+        with:
+          only-labels: 'needs-logs'
+          days-before-issue-stale: 5
+          days-before-issue-close: 5
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+          exempt-issue-labels: 'pinned,confirmed,in-progress'
+          stale-issue-message: >
+            Friendly reminder: this issue is still waiting for logs (`bin\larp.exe zip-logs`,
+            `logs\play.log`, or a `LARP_D3D12_DRED=1` log for GPU hangs). Please drag and drop
+            them here within 5 days or this issue will auto-close as incomplete (you can reopen
+            anytime once logs are attached!).
+          close-issue-message: >
+            Closing automatically because no logs were attached after 10 days. Feel free to
+            comment with `bin\larp.exe zip-logs` attached and we will gladly reopen and investigate!
+          operations-per-run: 50

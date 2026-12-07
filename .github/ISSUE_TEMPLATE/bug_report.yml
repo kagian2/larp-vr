@@ -1,0 +1,96 @@
+name: Bug / Crash Report
+description: Report a crash, device removal, audio bug, input issue, or visual glitch (requires logs and hardware info).
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! **Issues without hardware details and `play.log` / `zip-logs` cannot be diagnosed and may be closed as incomplete.**
+        Please search existing issues first and check the latest release notes before filing.
+
+  - type: dropdown
+    id: channel
+    attributes:
+      label: Platform & Release Channel
+      description: Which build are you running?
+      options:
+        - Windows (NVIDIA) [Stable]
+        - Windows (AMD Radeon) [Test]
+        - Linux / SteamOS / Proton
+        - Built from source
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Larp Version & Build Commit
+      description: Found in `Larp\BUILD.txt` or the first lines of `play.log`.
+      placeholder: "e.g. v1.1.8 (FULL zip) / main 33974a0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Console Profile
+      options:
+        - Xbox Series X (series-x.cmd)
+        - Xbox Series S (series-s.cmd)
+        - Custom launch command
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware, Driver & OS
+      description: Exact GPU model, exact driver version (or Mesa/Proton version on Linux), CPU, RAM, and OS build.
+      placeholder: |
+        - GPU: e.g. RTX 3070 Ti 8 GB / RX 7900 XT 20 GB
+        - Driver / Mesa / Proton: e.g. NVIDIA 581.xx / Adrenalin 26.11.2 / Mesa 26.3 + Proton Experimental
+        - CPU & RAM: e.g. Ryzen 5 5600X, 32 GB DDR4
+        - OS: e.g. Windows 11 24H2 / Arch Linux / SteamOS
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What Happened & Steps to Reproduce
+      description: Describe clearly what broke, when it happens (startup, shader compile, world entry, after X minutes), and whether it reproduces every run.
+    validations:
+      required: true
+
+  - type: textarea
+    id: settings
+    attributes:
+      label: Active Settings, Env Vars & Mods
+      description: List any non-default `settings.ini` options, `LARP_*` env vars, or mods/unlocker (or write "stock / no mods").
+      placeholder: "e.g. DLSS Quality, FG 2x, no mods, nv-profile --mb 2048 applied"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (`bin\larp.exe zip-logs` or `play.log`)
+      description: |
+        Drag and drop the zip created by `bin\larp.exe zip-logs` (or `logs\play.log` + `data\<title_id>\crashes.log`).
+        For GPU hangs (`0x887A0005` / `0x887A0006` / `-2005270523`), please run once with `LARP_D3D12_DRED=1` and attach that log.
+      placeholder: "Drag and drop zip-logs archive or play.log here"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-Submission Checklist
+      options:
+        - label: I tested on the latest release for my channel (NVIDIA Stable / AMD Test / Linux-Proton).
+          required: true
+        - label: I searched open issues and confirmed this is not a duplicate.
+          required: true
+        - label: My report contains NO copyrighted game files, dumps, keys, or piracy/repack links.
+          required: true
