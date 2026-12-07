@@ -381,6 +381,12 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
 }
 
+/// The title's camera of the frame the calling thread draws: only on the title's thread that records its
+/// upscaler dispatch (the source reads that thread's own data).
+pub(crate) fn camera_here() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
+}
+
 /// Asks each generator whether it is there, and keeps the answers for
 /// [`offered`]: NGX, once [`crate::dlss::prepare`] made it ready, and AMD's
 /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:
@@ -892,6 +898,7 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     crate::vr::title_fov(d.fov);
+    crate::vrstereo::dispatched(list, d);
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
     if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
         return;

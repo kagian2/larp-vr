@@ -1,36 +1,37 @@
-//! Head-tracked VR through OpenXR (`LARP_VR=1`): the headset's head turns
-//! the title's camera, and the presented frame is shown in the headset as a
-//! flat screen.
+//! Head-tracked VR through OpenXR (`LARP_VR=1`): the headset's head turns the title's camera, and the
+//! headset shows the game around the player, in stereo, at the headset's own rate.
 //!
-//! - **Head to camera.** A thread of ours runs the OpenXR frame loop and
-//!   keeps the head's latest yaw and pitch. The title's look hook
-//!   (`larp_hle::mousehook`) takes the change since its last call
-//!   ([`take_head_delta`]) and adds it to the title's heading and pitch, as
-//!   the mouse camera does: 1:1 radians, no stick, no smoothing.
-//! - **Frame to headset.** At each present ([`mirror_begin`] /
-//!   [`mirror_end`]) the back buffer is copied into an OpenXR swapchain image
-//!   on the graphics queue the session was made with. The frame loop shows
-//!   the last image as a quad layer.
-//! - **Anchored screen** (default, `LARP_VR_SCREEN=anchored`): the quad is
-//!   placed in the room where the head looked when the camera of that frame
-//!   was taken, so between the title's frames the compositor keeps the world
-//!   still while the head moves (rotational reprojection; the screen's edge
-//!   shows when the head outruns the title). `LARP_VR_SCREEN=locked` keeps it
-//!   fixed in front of the eyes instead.
+//! - **Head to camera.** Our frame loop keeps the head's latest yaw and pitch. The title's look hook
+//!   (`larp_hle::mousehook`) takes the change since its last call ([`take_head_delta`]) and adds it to the
+//!   title's heading and pitch, 1:1 radians: looking behind turns the camera behind. The stick still turns
+//!   it too, as smooth turning does in VR games.
+//! - **The game's frames** (at its present, `crate::vrstereo`): each eye made from the picture and the
+//!   title's depth (stereo 3D; `LARP_VR_3D=0` for both alike), and the picture painted into a panorama
+//!   around the player where its camera looked.
+//! - **The headset's frames** (our loop, on a queue of its own at high priority, at the headset's rate):
+//!   each eye's pixel shows the last game frame where that frame's camera saw it, else the panorama, for
+//!   the eye's pose now. Turning the head between game frames turns the world, not the picture
+//!   (rotational reprojection), and where the game frame does not reach (its edge, behind, a fast turn)
+//!   what was last seen there shows instead of black.
 //!
-//! The screen's vertical size is the title's own vertical field of view
-//! (from its upscaler dispatch, when DLSS or FSR is on) so that turning
-//! the head moves the world at the right speed; `LARP_VR_FOV` (degrees)
-//! overrides it. `LARP_VR_DISTANCE` (meters, default 2) only changes the
-//! screen's stereo depth. `LARP_VR_PITCH=0` leaves pitch to the stick.
+//! **Where a frame looked.** The title's camera of each frame (`crate::dlssfg` camera, read at its upscaler
+//! dispatch) gives its direction in the game's world; the room's yaw differs from the world's by an offset
+//! that follows the stick's turns. The offset is found by pairing the head's yaws given to the camera with
+//! the camera's yaws: of the pairings at 0 to 3 hand-outs' lag and either turning sense, the one whose
+//! offset is steadiest is taken. Pitch is the camera's own, so the picture sits where the game really
+//! looked when it holds the camera's pitch. Without the camera (no DLSS or FSR), the head's turn given to
+//! the frame is used.
 //!
-//! The OpenXR loader (`openxr_loader.dll`, Khronos OpenXR SDK) is not part of
-//! this repository: put it beside `larp.exe` or name it with
-//! `LARP_VR_LOADER`. The headset runtime (Meta Quest Link / Air Link, Virtual
-//! Desktop's VDXR, SteamVR) must be the system's active OpenXR runtime.
+//! Switches: `LARP_VR_3D_SCALE` (depth strength, 1 life size), `LARP_VR_FOV` (the title's vertical field of
+//! view in degrees, where its upscaler does not give it), `LARP_VR_PITCH=0` (pitch stays on the stick),
+//! `LARP_VR_RES` (the headset's resolution, times its recommended), `LARP_VR_WORLD_DIM` (brightness of
+//! what the panorama shows, 0-1), `LARP_VR_LOADER` (`openxr_loader.dll`'s path; else beside `larp.exe`).
+//! The headset runtime (Meta Quest Link / Air Link, Virtual Desktop's VDXR, SteamVR) must be the system's
+//! active OpenXR runtime.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use openxr as xr;
@@ -38,11 +39,13 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-/// The look hook counts the camera as live while it was asked for this
-/// recently; otherwise the screen follows the head (menus, the map).
-const LIVE_US: u64 = 100_000;
+use crate::vrstereo::{Eye, Scene, View};
+
+/// The title's camera counts as known while it was read this recently.
+const CAMERA_US: u64 = 250_000;
 const DEFAULT_FOV_DEGREES: f32 = 55.0;
-const DEFAULT_DISTANCE: f32 = 2.0;
+/// Command allocators of the headset's loop, used in turn.
+const ALLOCATORS: usize = 3;
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
@@ -61,16 +64,21 @@ fn parse_in(value: Option<&str>, range: std::ops::RangeInclusive<f32>) -> Option
 
 static WANTED: LazyLock<bool> = LazyLock::new(|| parse_on(env("LARP_VR").as_deref(), false));
 static PITCH: LazyLock<bool> = LazyLock::new(|| parse_on(env("LARP_VR_PITCH").as_deref(), true));
-static LOCKED: LazyLock<bool> =
-    LazyLock::new(|| env("LARP_VR_SCREEN").is_some_and(|v| v.eq_ignore_ascii_case("locked")));
-static FOV_OVERRIDE: LazyLock<Option<f32>> =
-    LazyLock::new(|| parse_in(env("LARP_VR_FOV").as_deref(), 10.0..=150.0));
-static DISTANCE: LazyLock<f32> =
-    LazyLock::new(|| parse_in(env("LARP_VR_DISTANCE").as_deref(), 0.3..=50.0).unwrap_or(DEFAULT_DISTANCE));
+static STEREO: LazyLock<bool> = LazyLock::new(|| parse_on(env("LARP_VR_3D").as_deref(), true));
+static WORLD_SCALE: LazyLock<f32> =
+    LazyLock::new(|| parse_in(env("LARP_VR_3D_SCALE").as_deref(), 0.0..=20.0).unwrap_or(1.0));
+static FOV_OVERRIDE: LazyLock<Option<f32>> = LazyLock::new(|| parse_in(env("LARP_VR_FOV").as_deref(), 10.0..=150.0));
+static RES_SCALE: LazyLock<f32> = LazyLock::new(|| parse_in(env("LARP_VR_RES").as_deref(), 0.3..=2.0).unwrap_or(1.0));
+static DIM: LazyLock<f32> = LazyLock::new(|| parse_in(env("LARP_VR_WORLD_DIM").as_deref(), 0.0..=1.0).unwrap_or(0.85));
 
 /// Whether VR was asked for (`LARP_VR=1`).
 pub fn wanted() -> bool {
     *WANTED
+}
+
+/// Whether the eyes get stereo 3D (`LARP_VR=1`, `LARP_VR_3D` not off).
+pub(crate) fn stereo_wanted() -> bool {
+    *WANTED && *STEREO
 }
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -101,75 +109,52 @@ fn rotate(q: xr::Quaternionf, v: [f32; 3]) -> [f32; 3] {
     [v[0] + q.w * t[0] + ut[0], v[1] + q.w * t[1] + ut[1], v[2] + q.w * t[2] + ut[2]]
 }
 
-/// Yaw (about +Y, left positive) and pitch (up positive) of where `q` looks,
-/// in OpenXR's frame: Y up, -Z forward, right handed. Roll is dropped.
+/// Yaw (about +Y, left positive) and pitch (up positive) of where `q` looks, in OpenXR's frame: Y up, -Z
+/// forward, right handed. Roll is dropped.
 fn yaw_pitch(q: xr::Quaternionf) -> (f32, f32) {
     let f = rotate(q, [0.0, 0.0, -1.0]);
-    let yaw = (-f[0]).atan2(-f[2]);
-    let pitch = f[1].clamp(-1.0, 1.0).asin();
-    (yaw, pitch)
+    ((-f[0]).atan2(-f[2]), f[1].clamp(-1.0, 1.0).asin())
 }
 
-/// The orientation that looks at `yaw`, `pitch` with no roll: yaw about Y,
-/// then pitch about the turned X.
+/// The orientation that looks at `yaw`, `pitch` with no roll: yaw about Y, then pitch about the turned X.
+#[cfg(test)]
 fn from_yaw_pitch(yaw: f32, pitch: f32) -> xr::Quaternionf {
     let (sy, cy) = (yaw * 0.5).sin_cos();
     let (sp, cp) = (pitch * 0.5).sin_cos();
-    // (0, sy, 0, cy) * (sp, 0, 0, cp)
     xr::Quaternionf { x: cy * sp, y: sy * cp, z: -sy * sp, w: cy * cp }
 }
 
-/// The quad's size at `distance` for a vertical field of view and aspect.
-fn quad_size(fov_degrees: f32, aspect: f32, distance: f32) -> xr::Extent2Df {
-    let height = 2.0 * distance * (fov_degrees.to_radians() * 0.5).tan();
-    xr::Extent2Df { width: height * aspect, height }
+/// The heading (about the world's up, counterclockwise from +X) and pitch of a camera matrix whose rows
+/// are right, up, back and position, in a world with Z up.
+fn camera_angles(matrix: &[[f32; 4]; 4]) -> Option<(f32, f32)> {
+    let f = [-matrix[2][0], -matrix[2][1], -matrix[2][2]];
+    let len = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+    if !len.is_finite() || len < 1e-3 {
+        return None;
+    }
+    let f = f.map(|c| c / len);
+    Some((f[1].atan2(f[0]), f[2].clamp(-1.0, 1.0).asin()))
 }
 
-// --------------------------------------------------------- shared state --
+// ----------------------------------------------------------- head state --
 
 #[derive(Clone, Copy, Default)]
 struct Head {
     yaw: f32,
     pitch: f32,
-    position: [f32; 3],
 }
 
 /// The head as the frame loop last located it (None: not tracked).
 static HEAD: Mutex<Option<Head>> = Mutex::new(None);
-/// The runtime moved the reference space (recentred): the next hand-out
-/// starts over instead of turning the camera by the jump.
+/// The runtime moved the reference space (recentred): the next hand-out starts over.
 static RECENTRED: AtomicBool = AtomicBool::new(false);
-/// The head's yaw and pitch last given to the title, and when.
+/// The head's yaw and pitch last given to the title, and the yaws given before (newest first).
 static GIVEN: Mutex<Option<(f32, f32)>> = Mutex::new(None);
-static GIVEN_US: AtomicU64 = AtomicU64::new(0);
+static GIVEN_YAWS: Mutex<VecDeque<f32>> = Mutex::new(VecDeque::new());
 
-/// Where the screen of the image last released goes: the head's yaw and
-/// pitch when its camera was taken, and its vertical field of view.
-#[derive(Clone, Copy)]
-struct Shown {
-    yaw: f32,
-    pitch: f32,
-    fov_degrees: f32,
-    aspect: f32,
-}
-
-static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
-
-/// The title's vertical field of view (radians, as bits; 0: not seen), from
-/// its upscaler dispatch (`crate::dlssfg::dispatched`).
-static TITLE_FOV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// The vertical field of view (radians) the title gave its upscaler.
-pub(crate) fn title_fov(radians: f32) {
-    if radians.is_finite() && radians > 0.0 {
-        TITLE_FOV.store(radians.to_bits(), Ordering::Relaxed);
-    }
-}
-
-/// The change of the head's yaw and pitch (radians; yaw left and pitch up
-/// positive) since the last call, for the title's camera; `None` while the
-/// headset is not tracking. `fresh`: the camera was not asked for lately
-/// (menus), so the head's motion meanwhile is not given.
+/// The change of the head's yaw and pitch (radians; yaw left and pitch up positive) since the last call,
+/// for the title's camera; `None` while the headset is not tracking. `fresh`: the camera was not asked for
+/// lately (menus), so the head's motion meanwhile is not given.
 pub fn take_head_delta(fresh: bool) -> Option<(f32, f32)> {
     let head = (*held(&HEAD))?;
     let mut given = held(&GIVEN);
@@ -179,50 +164,239 @@ pub fn take_head_delta(fresh: bool) -> Option<(f32, f32)> {
         _ => (0.0, 0.0),
     };
     *given = Some((head.yaw, head.pitch));
-    GIVEN_US.store(now_us(), Ordering::Release);
+    drop(given);
+    let mut yaws = held(&GIVEN_YAWS);
+    yaws.push_front(head.yaw);
+    yaws.truncate(8);
     Some(if *PITCH { delta } else { (delta.0, 0.0) })
 }
 
-// --------------------------------------------------------------- session --
+/// The title's vertical field of view (radians, as bits; 0: not seen), from its upscaler dispatch.
+static TITLE_FOV: AtomicU32 = AtomicU32::new(0);
 
-struct Chain {
-    swapchain: xr::Swapchain<xr::D3D12>,
-    images: Vec<ID3D12Resource>,
+/// The vertical field of view (radians) the title gave its upscaler.
+pub(crate) fn title_fov(radians: f32) {
+    if radians.is_finite() && radians > 0.0 {
+        TITLE_FOV.store(radians.to_bits(), Ordering::Relaxed);
+    }
+}
+
+// ------------------------------------------------------------ calibration --
+
+/// The title's camera and how its world's yaw meets the room's.
+struct Calibration {
+    /// The last camera's heading and pitch, and when it was read.
+    heading: f32,
+    pitch: f32,
+    at_us: u64,
+    /// Per pairing (sense, lag): the last offset and how much it moves (a running mean).
+    last: [[f32; 4]; 2],
+    moves: [[f32; 4]; 2],
+    seen: u32,
+    /// The pairing taken: the sense (1 or -1) and the offset of the room's yaw over the panorama's.
+    sense: f32,
+    offset: f32,
+}
+
+impl Calibration {
+    const NEW: Calibration = Calibration {
+        heading: 0.0,
+        pitch: 0.0,
+        at_us: 0,
+        last: [[0.0; 4]; 2],
+        moves: [[0.0; 4]; 2],
+        seen: 0,
+        sense: 1.0,
+        offset: 0.0,
+    };
+
+    /// A camera read: its heading paired with the yaws given (newest first).
+    fn camera(&mut self, heading: f32, pitch: f32, yaws: &[f32], now: u64) {
+        (self.heading, self.pitch, self.at_us) = (heading, pitch, now);
+        if yaws.len() < 4 {
+            return;
+        }
+        for (s, sense) in [1.0f32, -1.0].into_iter().enumerate() {
+            for lag in 0..4 {
+                let offset = wrap(yaws[lag] - sense * heading);
+                let moved = wrap(offset - self.last[s][lag]).abs();
+                self.moves[s][lag] = if self.seen == 0 { moved } else { self.moves[s][lag] * 0.97 + moved * 0.03 };
+                self.last[s][lag] = offset;
+            }
+        }
+        self.seen = self.seen.saturating_add(1);
+        // The steadiest pairing; the first frames keep sense 1, lag 1.
+        let (mut best, mut least) = ((0, 1), f32::MAX);
+        if self.seen >= 30 {
+            for s in 0..2 {
+                for lag in 0..4 {
+                    if self.moves[s][lag] < least {
+                        (best, least) = ((s, lag), self.moves[s][lag]);
+                    }
+                }
+            }
+        }
+        self.sense = if best.0 == 0 { 1.0 } else { -1.0 };
+        self.offset = self.last[best.0][best.1];
+    }
+}
+
+static CALIBRATION: Mutex<Calibration> = Mutex::new(Calibration::NEW);
+
+/// The title's camera of the frame whose upscaler dispatch is being recorded (a title thread).
+pub(crate) fn frame_camera(matrix: &[[f32; 4]; 4]) {
+    let Some((heading, pitch)) = camera_angles(matrix) else { return };
+    let yaws: Vec<f32> = held(&GIVEN_YAWS).iter().copied().collect();
+    held(&CALIBRATION).camera(heading, pitch, &yaws, now_us());
+}
+
+/// Where the frame now presented looked, in the panorama's directions, and the room's yaw over the
+/// panorama's.
+fn frame_view(aspect: f32) -> (View, f32) {
+    let title = f32::from_bits(TITLE_FOV.load(Ordering::Relaxed)).to_degrees();
+    let fov = FOV_OVERRIDE
+        .or(Some(title).filter(|f| f.is_finite() && (10.0..=150.0).contains(f)))
+        .unwrap_or(DEFAULT_FOV_DEGREES);
+    let tan_v = (fov.to_radians() * 0.5).tan();
+    let tan_h = tan_v * aspect;
+    let calibration = held(&CALIBRATION);
+    if now_us().saturating_sub(calibration.at_us) < CAMERA_US {
+        let view = View { yaw: calibration.sense * calibration.heading, pitch: calibration.pitch, tan_h, tan_v };
+        return (view, calibration.offset);
+    }
+    drop(calibration);
+    // No camera: where the head was turned for the frame (the panorama is the room's own).
+    let (yaw, pitch) = (*held(&GIVEN)).or_else(|| held(&HEAD).map(|h| (h.yaw, h.pitch))).unwrap_or_default();
+    (View { yaw, pitch: if *PITCH { pitch } else { 0.0 }, tan_h, tan_v }, 0.0)
+}
+
+// ------------------------------------------------------------- the scene --
+
+/// A frame the present finished: the scene it is in, which of its two frames, where it looked, the room's
+/// offset, and the value of [`Fences::scene`] the host's graphics queue signals once it is written.
+#[derive(Clone)]
+struct Published {
+    scene: Arc<Scene>,
+    frame: usize,
+    view: View,
+    offset: f32,
+    written: u64,
+}
+
+static PUBLISHED: Mutex<Option<Published>> = Mutex::new(None);
+/// The scene the present writes.
+static SCENE: Mutex<Option<Arc<Scene>>> = Mutex::new(None);
+
+/// The fences between the host's graphics queue and the headset's queue.
+struct Fences {
+    /// Signalled on the graphics queue behind each present's passes.
+    scene: ID3D12Fence,
+    scene_value: AtomicU64,
+    /// Signalled on the headset's queue behind each of its lists; per scene frame, the value behind the
+    /// last list that read it.
+    headset: ID3D12Fence,
+    read: [AtomicU64; 2],
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Fences {}
+// SAFETY: as above.
+unsafe impl Sync for Fences {}
+
+static FENCES: OnceLock<Fences> = OnceLock::new();
+/// The session runs: the present writes the scene.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+static STARTED: AtomicBool = AtomicBool::new(false);
+/// The distance between the eyes, meters (as bits), as the runtime places them.
+static IPD: AtomicU32 = AtomicU32::new(0x3D83_126F); // 0.064
+
+/// What one present gives the headset.
+pub(crate) struct Mirror {
+    scene: Arc<Scene>,
+    frame: usize,
+    view: View,
+    offset: f32,
+    /// [`record`] wrote the frame.
+    recorded: bool,
+}
+
+/// Starts VR at the first present and, while the headset shows, picks the scene's frame this present
+/// writes: the one the headset's loop is not reading, the host's `queue` made to wait until its last read
+/// has run. Then [`record`] and [`mirror_end`].
+pub(crate) fn mirror_begin(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
-    /// An image was released: the layer may name the swapchain.
-    released: bool,
+) -> Option<Mirror> {
+    if !*WANTED {
+        return None;
+    }
+    start(device);
+    if !RUNNING.load(Ordering::Acquire) {
+        return None;
+    }
+    let fences = FENCES.get()?;
+    let scene = crate::vrstereo::scene_for(device, &mut held(&SCENE), [width, height], format)?;
+    let frame = held(&PUBLISHED).as_ref().filter(|p| Arc::ptr_eq(&p.scene, &scene)).map_or(0, |p| 1 - p.frame);
+    let read = fences.read[frame].load(Ordering::Acquire);
+    if read != 0 {
+        // SAFETY: our fence, at a value whose signal is on the headset's queue.
+        if let Err(e) = unsafe { queue.Wait(&fences.headset, read) } {
+            tracing::warn!(error = %e, "vr: the graphics queue could not wait for the headset's");
+            return None;
+        }
+    }
+    if format != DXGI_FORMAT_R8G8B8A8_UNORM && format != DXGI_FORMAT_B8G8R8A8_UNORM {
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            tracing::warn!(format = format.0, "vr: the picture is not 8-bit SDR; colors in the headset may be off (turn HDR off)");
+        }
+    }
+    let (view, offset) = frame_view(width as f32 / height.max(1) as f32);
+    Some(Mirror { scene, frame, view, offset, recorded: false })
 }
 
-struct Shared {
-    session: xr::Session<xr::D3D12>,
-    /// Formats the runtime takes, as DXGI values.
-    formats: Vec<u32>,
-    chain: Option<Chain>,
-    /// Swapchains of an earlier size, kept: a copy into one may still run.
-    retired: Vec<xr::Swapchain<xr::D3D12>>,
-    running: bool,
-}
-
-// SAFETY: OpenXR handles may be used from any thread when calls on one
-// handle are externally synchronized, which the mutex does; the D3D12
-// resources are free-threaded.
-unsafe impl Send for Shared {}
-
-static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
-static STARTED: AtomicBool = AtomicBool::new(false);
-
-/// The swapchain format for a back buffer's: the sRGB twin of an 8-bit
-/// format (the back buffer holds gamma-encoded values, which a UNORM
-/// swapchain would encode again), else the same.
-fn xr_format(back: DXGI_FORMAT) -> DXGI_FORMAT {
-    match back {
-        DXGI_FORMAT_R8G8B8A8_UNORM => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-        DXGI_FORMAT_B8G8R8A8_UNORM => DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-        other => other,
+/// Records the present's passes on `list` from `back` (in `COPY_SOURCE`, left so).
+///
+/// # Safety
+/// `list` is open and is submitted to the queue of [`mirror_begin`] before [`mirror_end`].
+pub(crate) unsafe fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, mirror: &mut Mirror) {
+    let height = mirror.scene.eye[1] as f32;
+    // Half the eyes' distance times the focal length in pixels: a point at z meters moves shift / z.
+    let shift = if stereo_wanted() {
+        let ipd = f32::from_bits(IPD.load(Ordering::Relaxed));
+        0.5 * ipd * *WORLD_SCALE * (height * 0.5 / mirror.view.tan_v.max(1e-3))
+    } else {
+        0.0
+    };
+    // SAFETY: the caller's open list; the frame not read until the list has run (`mirror_begin`'s wait).
+    let done = unsafe { crate::vrstereo::record_present(device, list, back, &mirror.scene, mirror.frame, shift, mirror.view) };
+    mirror.recorded = done.is_some();
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if done == Some(true) && !ONCE.swap(true, Ordering::Relaxed) {
+        tracing::info!(shift, "vr: stereo 3D from the title's depth");
+        println!("vr             stereo 3D from the game's depth");
     }
 }
+
+/// After the list of [`record`] was submitted to `queue`: the frame goes to the headset.
+pub(crate) fn mirror_end(queue: &ID3D12CommandQueue, mirror: Mirror) {
+    let Some(fences) = FENCES.get() else { return };
+    if !mirror.recorded {
+        return;
+    }
+    let value = fences.scene_value.fetch_add(1, Ordering::AcqRel) + 1;
+    // SAFETY: our fence on the queue the frame's list was submitted to.
+    if unsafe { queue.Signal(&fences.scene, value) }.is_err() {
+        return;
+    }
+    *held(&PUBLISHED) =
+        Some(Published { scene: mirror.scene, frame: mirror.frame, view: mirror.view, offset: mirror.offset, written: value });
+}
+
+// --------------------------------------------------------------- session --
 
 fn entry() -> Result<xr::Entry, String> {
     let mut tried = Vec::new();
@@ -243,34 +417,74 @@ fn entry() -> Result<xr::Entry, String> {
             Err(e) => tried.push(format!("{}: {e}", place.display())),
         }
     }
-    Err(format!(
-        "openxr_loader.dll not found (put it beside larp.exe or set LARP_VR_LOADER); tried {}",
-        tried.join("; ")
-    ))
+    Err(format!("openxr_loader.dll not found (put it beside larp.exe or set LARP_VR_LOADER); tried {}", tried.join("; ")))
 }
 
-fn start(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+fn start(device: &ID3D12Device) {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let (device, queue) = (device.clone(), queue.clone());
+    let device = device.clone();
     let spawned = std::thread::Builder::new().name("larp vr".into()).spawn(move || {
-        match run(&device, &queue) {
+        match run(&device) {
             Ok(()) => tracing::info!("vr: the OpenXR session ended"),
             Err(e) => {
                 tracing::warn!("vr: {e}");
                 println!("vr             off: {e}");
             }
         }
+        RUNNING.store(false, Ordering::Release);
         *held(&HEAD) = None;
-        *held(&SHARED) = None;
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "vr: no thread for the OpenXR frame loop");
     }
 }
 
-fn run(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<(), String> {
+/// The headset loop's own GPU objects.
+struct Gpu {
+    queue: ID3D12CommandQueue,
+    allocators: Vec<ID3D12CommandAllocator>,
+    list: ID3D12GraphicsCommandList,
+    /// Per allocator: the headset fence's value behind its last list, and the scene that list read (kept
+    /// until it has run).
+    behind: Vec<(u64, Option<Arc<Scene>>)>,
+    value: u64,
+    turn: usize,
+}
+
+fn gpu(device: &ID3D12Device) -> Result<Gpu, String> {
+    // SAFETY: plain creation.
+    unsafe {
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                ..Default::default()
+            })
+            .map_err(|e| format!("queue ({e})"))?;
+        let mut allocators = Vec::new();
+        for _ in 0..ALLOCATORS {
+            allocators.push(
+                device
+                    .CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .map_err(|e| format!("allocator ({e})"))?,
+            );
+        }
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocators[0], None)
+            .map_err(|e| format!("list ({e})"))?;
+        list.Close().map_err(|e| format!("list ({e})"))?;
+        let scene: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| format!("fence ({e})"))?;
+        let headset: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| format!("fence ({e})"))?;
+        let _ = FENCES.set(Fences { scene, scene_value: AtomicU64::new(0), headset, read: [AtomicU64::new(0), AtomicU64::new(0)] });
+        Ok(Gpu { queue, allocators, list, behind: (0..ALLOCATORS).map(|_| (0, None)).collect(), value: 0, turn: 0 })
+    }
+}
+
+fn run(device: &ID3D12Device) -> Result<(), String> {
+    let mut gpu = gpu(device).map_err(|e| format!("the headset's GPU objects: {e}"))?;
+    let fences = FENCES.get().ok_or("no fences")?;
     let entry = entry()?;
     let available = entry.enumerate_extensions().map_err(|e| format!("extensions: {e}"))?;
     if !available.khr_d3d12_enable {
@@ -307,35 +521,73 @@ fn run(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<(), String> 
     // SAFETY: a plain query of a live device.
     let luid = unsafe { device.GetAdapterLuid() };
     let ours = (u64::from(luid.HighPart as u32) << 32) | u64::from(luid.LowPart);
-    let theirs = requirements.adapter_luid;
     // SAFETY: LUID is two plain integers on both sides.
-    let theirs: u64 = unsafe { std::mem::transmute_copy(&theirs) };
+    let theirs: u64 = unsafe { std::mem::transmute_copy(&requirements.adapter_luid) };
     if ours != theirs {
         tracing::warn!(ours, theirs, "vr: the headset runtime wants another GPU than the one larp renders on");
     }
-    // SAFETY: a live device and its graphics queue, which outlive the session
-    // (they are the host's, kept for the process).
+    let views = instance
+        .enumerate_view_configuration_views(system, xr::ViewConfigurationType::PRIMARY_STEREO)
+        .map_err(|e| format!("views: {e}"))?;
+    let first = views.first().ok_or("no views")?;
+    let eye = [
+        ((first.recommended_image_rect_width as f32 * *RES_SCALE) as u32).clamp(256, first.max_image_rect_width.max(256)),
+        ((first.recommended_image_rect_height as f32 * *RES_SCALE) as u32).clamp(256, first.max_image_rect_height.max(256)),
+    ];
+    // SAFETY: a live device and our own queue, which outlive the session (kept for the process).
     let (session, mut waiter, mut stream) = unsafe {
         instance.create_session::<xr::D3D12>(
             system,
-            &xr::d3d::SessionCreateInfoD3D12 { device: device.as_raw().cast(), queue: queue.as_raw().cast() },
+            &xr::d3d::SessionCreateInfoD3D12 { device: device.as_raw().cast(), queue: gpu.queue.as_raw().cast() },
         )
     }
     .map_err(|e| format!("session: {e}"))?;
-    let identity = xr::Posef::IDENTITY;
     let local = session
-        .create_reference_space(xr::ReferenceSpaceType::LOCAL, identity)
+        .create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)
         .map_err(|e| format!("local space: {e}"))?;
-    let view = session
-        .create_reference_space(xr::ReferenceSpaceType::VIEW, identity)
+    let view_space = session
+        .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
         .map_err(|e| format!("view space: {e}"))?;
     let formats = session.enumerate_swapchain_formats().map_err(|e| format!("swapchain formats: {e}"))?;
-    *held(&SHARED) = Some(Shared { session: session.clone(), formats, chain: None, retired: Vec::new(), running: false });
-    tracing::info!(%runtime, "vr: OpenXR session made");
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    if !formats.contains(&(format.0 as u32)) {
+        return Err("the headset runtime takes no 8-bit sRGB swapchain".into());
+    }
+    let mut swapchain = session
+        .create_swapchain(&xr::SwapchainCreateInfo::<xr::D3D12> {
+            create_flags: xr::SwapchainCreateFlags::EMPTY,
+            usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::TRANSFER_DST,
+            format: format.0 as u32,
+            sample_count: 1,
+            width: eye[0] * 2,
+            height: eye[1],
+            face_count: 1,
+            array_size: 1,
+            mip_count: 1,
+        })
+        .map_err(|e| format!("swapchain: {e}"))?;
+    let images: Vec<ID3D12Resource> = swapchain
+        .enumerate_images()
+        .map_err(|e| format!("swapchain images: {e}"))?
+        .into_iter()
+        .filter_map(|raw| {
+            let raw: *mut std::ffi::c_void = raw.cast();
+            // SAFETY: the runtime's live images; cloning adds a reference.
+            unsafe { ID3D12Resource::from_raw_borrowed(&raw) }.cloned()
+        })
+        .collect();
+    let output = crate::vrstereo::make(
+        device,
+        &crate::vrstereo::texture_desc([eye[0] * 2, eye[1]], DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    )
+    .ok_or("the headset's output texture")?;
+    tracing::info!(%runtime, width = eye[0], height = eye[1], "vr: OpenXR session made");
     println!(
-        "vr             on: {runtime}; screen {}, distance {:.1} m, pitch {}",
-        if *LOCKED { "locked to the head" } else { "anchored (reprojected)" },
-        *DISTANCE,
+        "vr             on: {runtime}; {}x{} per eye, {}, pitch {}",
+        eye[0],
+        eye[1],
+        if *STEREO { format!("stereo 3D x{}", *WORLD_SCALE) } else { "no stereo".into() },
         if *PITCH { "tracked" } else { "off" }
     );
 
@@ -346,9 +598,7 @@ fn run(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<(), String> 
             match event {
                 xr::Event::SessionStateChanged(changed) => match changed.state() {
                     xr::SessionState::READY => {
-                        session
-                            .begin(xr::ViewConfigurationType::PRIMARY_STEREO)
-                            .map_err(|e| format!("begin: {e}"))?;
+                        session.begin(xr::ViewConfigurationType::PRIMARY_STEREO).map_err(|e| format!("begin: {e}"))?;
                         running = true;
                     }
                     xr::SessionState::STOPPING => {
@@ -364,9 +614,7 @@ fn run(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<(), String> 
                 _ => {}
             }
         }
-        if let Some(shared) = held(&SHARED).as_mut() {
-            shared.running = running;
-        }
+        RUNNING.store(running, Ordering::Release);
         if !running {
             std::thread::sleep(std::time::Duration::from_millis(50));
             continue;
@@ -374,172 +622,98 @@ fn run(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<(), String> 
         let state = waiter.wait().map_err(|e| format!("wait frame: {e}"))?;
         stream.begin().map_err(|e| format!("begin frame: {e}"))?;
         let time = state.predicted_display_time;
-        let located = view.locate(&local, time).ok().filter(|l| {
-            l.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
-        });
-        let head = located.map(|l| {
-            let (yaw, pitch) = yaw_pitch(l.pose.orientation);
-            let p = l.pose.position;
-            Head { yaw, pitch, position: [p.x, p.y, p.z] }
-        });
-        *held(&HEAD) = head;
-
-        let shared = held(&SHARED);
-        let chain = shared.as_ref().and_then(|s| s.chain.as_ref()).filter(|c| c.released);
-        let shown = *held(&SHOWN);
-        let ended = match (state.should_render, chain, shown, head) {
-            (true, Some(chain), Some(shown), Some(head)) => {
-                let size = quad_size(shown.fov_degrees, shown.aspect, *DISTANCE);
-                let rect = xr::Rect2Di {
-                    offset: xr::Offset2Di { x: 0, y: 0 },
-                    extent: xr::Extent2Di { width: chain.width as i32, height: chain.height as i32 },
-                };
-                let sub = xr::SwapchainSubImage::new().swapchain(&chain.swapchain).image_rect(rect).image_array_index(0);
-                let (space, pose) = if *LOCKED {
-                    (&view, xr::Posef {
-                        orientation: xr::Quaternionf::IDENTITY,
-                        position: xr::Vector3f { x: 0.0, y: 0.0, z: -*DISTANCE },
-                    })
-                } else {
-                    let orientation = from_yaw_pitch(shown.yaw, if *PITCH { shown.pitch } else { 0.0 });
-                    let f = rotate(orientation, [0.0, 0.0, -*DISTANCE]);
-                    let p = head.position;
-                    (&local, xr::Posef {
-                        orientation,
-                        position: xr::Vector3f { x: p[0] + f[0], y: p[1] + f[1], z: p[2] + f[2] },
-                    })
-                };
-                let quad = xr::CompositionLayerQuad::new()
-                    .space(space)
-                    .eye_visibility(xr::EyeVisibility::BOTH)
-                    .sub_image(sub)
-                    .pose(pose)
-                    .size(size);
-                stream.end(time, xr::EnvironmentBlendMode::OPAQUE, &[&quad])
-            }
-            _ => stream.end(time, xr::EnvironmentBlendMode::OPAQUE, &[]),
+        *held(&HEAD) = view_space
+            .locate(&local, time)
+            .ok()
+            .filter(|l| l.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID))
+            .map(|l| {
+                let (yaw, pitch) = yaw_pitch(l.pose.orientation);
+                Head { yaw, pitch }
+            });
+        let located = session
+            .locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, time, &local)
+            .ok()
+            .filter(|(flags, v)| flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) && v.len() >= 2);
+        let published = held(&PUBLISHED).clone();
+        let (Some((_, located)), Some(published), true) = (located, published, state.should_render) else {
+            stream.end(time, xr::EnvironmentBlendMode::OPAQUE, &[]).map_err(|e| format!("end frame: {e}"))?;
+            continue;
         };
-        drop(shared);
-        ended.map_err(|e| format!("end frame: {e}"))?;
-    }
-}
-
-// ---------------------------------------------------------------- mirror --
-
-/// A swapchain image acquired for one present's copy.
-pub(crate) struct Mirror {
-    pub(crate) image: ID3D12Resource,
-    shown: Shown,
-}
-
-/// Starts VR at the first present and, while the session runs, acquires a
-/// swapchain image of the back buffer's size for the present to copy into
-/// (from `COPY_SOURCE`; the image is in `RENDER_TARGET` and must be left so).
-/// Release it with [`mirror_end`] once the list that copies is submitted to
-/// `queue`.
-pub(crate) fn mirror_begin(
-    device: &ID3D12Device,
-    queue: &ID3D12CommandQueue,
-    width: u32,
-    height: u32,
-    format: DXGI_FORMAT,
-) -> Option<Mirror> {
-    if !*WANTED {
-        return None;
-    }
-    start(device, queue);
-    let mut guard = held(&SHARED);
-    let shared = guard.as_mut()?;
-    if !shared.running {
-        return None;
-    }
-    let want = xr_format(format);
-    let stale = shared.chain.as_ref().is_some_and(|c| (c.width, c.height, c.format) != (width, height, want));
-    if stale && let Some(old) = shared.chain.take() {
-        shared.retired.push(old.swapchain);
-    }
-    if shared.chain.is_none() {
-        if !shared.formats.contains(&(want.0 as u32)) {
-            static ONCE: AtomicBool = AtomicBool::new(false);
-            if !ONCE.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    format = want.0,
-                    taken = ?shared.formats,
-                    "vr: the headset runtime takes no swapchain of the back buffer's format (turn HDR off)"
-                );
-            }
-            return None;
+        let (l, r) = (located[0].pose.position, located[1].pose.position);
+        let ipd = ((l.x - r.x).powi(2) + (l.y - r.y).powi(2) + (l.z - r.z).powi(2)).sqrt();
+        if (0.04..=0.09).contains(&ipd) {
+            IPD.store(ipd.to_bits(), Ordering::Relaxed);
         }
-        if want != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB && want != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
-            tracing::warn!(format = want.0, "vr: the back buffer is not 8-bit SDR; colors in the headset may be off (turn HDR off)");
-        }
-        let info = xr::SwapchainCreateInfo::<xr::D3D12> {
-            create_flags: xr::SwapchainCreateFlags::EMPTY,
-            usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::TRANSFER_DST,
-            format: want.0 as u32,
-            sample_count: 1,
-            width,
-            height,
-            face_count: 1,
-            array_size: 1,
-            mip_count: 1,
-        };
-        let swapchain = match shared.session.create_swapchain(&info) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, width, height, "vr: no swapchain");
-                return None;
+
+        let index = swapchain.acquire_image().map_err(|e| format!("acquire: {e}"))? as usize;
+        swapchain.wait_image(xr::Duration::INFINITE).map_err(|e| format!("wait image: {e}"))?;
+        let image = images.get(index).ok_or("swapchain image index")?;
+        let turn = gpu.turn;
+        gpu.turn = (gpu.turn + 1) % ALLOCATORS;
+        // SAFETY: plain fence queries; our allocator once its last list has run; our list.
+        unsafe {
+            while fences.headset.GetCompletedValue() < gpu.behind[turn].0 {
+                std::thread::yield_now();
             }
+            gpu.allocators[turn].Reset().map_err(|e| format!("allocator reset: {e}"))?;
+            gpu.list.Reset(&gpu.allocators[turn], None).map_err(|e| format!("list reset: {e}"))?;
+        }
+        let eyes = [0, 1].map(|i| {
+            let v = &located[i];
+            let q = v.pose.orientation;
+            Eye {
+                orientation: [q.x, q.y, q.z, q.w],
+                tans: [v.fov.angle_left.tan(), v.fov.angle_right.tan(), v.fov.angle_up.tan(), v.fov.angle_down.tan()],
+            }
+        });
+        let list = &gpu.list;
+        // SAFETY: our open list; the output in unordered access between lists; the image in
+        // `RENDER_TARGET` as OpenXR hands it, left so.
+        unsafe {
+            crate::vrstereo::record_compose(
+                device,
+                list,
+                &published.scene,
+                Some((published.frame, published.view)),
+                eyes,
+                published.offset,
+                &output,
+                eye,
+                *DIM,
+            )
+            .ok_or("the headset's passes")?;
+            list.ResourceBarrier(&[
+                crate::host::transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                crate::host::transition(image, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.CopyResource(image, &output);
+            list.ResourceBarrier(&[
+                crate::host::transition(&output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                crate::host::transition(image, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            ]);
+            list.Close().map_err(|e| format!("list close: {e}"))?;
+            // Behind the present that wrote the frame; then our list; then our fence.
+            gpu.queue.Wait(&fences.scene, published.written).map_err(|e| format!("queue wait: {e}"))?;
+            gpu.queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| format!("list: {e}"))?)]);
+            gpu.value += 1;
+            gpu.queue.Signal(&fences.headset, gpu.value).map_err(|e| format!("queue signal: {e}"))?;
+        }
+        fences.read[published.frame].store(gpu.value, Ordering::Release);
+        gpu.behind[turn] = (gpu.value, Some(published.scene.clone()));
+        swapchain.release_image().map_err(|e| format!("release: {e}"))?;
+
+        let rect = |i: i32| xr::Rect2Di {
+            offset: xr::Offset2Di { x: i * eye[0] as i32, y: 0 },
+            extent: xr::Extent2Di { width: eye[0] as i32, height: eye[1] as i32 },
         };
-        let images = swapchain
-            .enumerate_images()
-            .ok()?
-            .into_iter()
-            // SAFETY: the runtime's live images; cloning adds a reference.
-            .filter_map(|raw| {
-                let raw: *mut std::ffi::c_void = raw.cast();
-                // SAFETY: as above.
-                unsafe { ID3D12Resource::from_raw_borrowed(&raw) }.cloned()
-            })
-            .collect();
-        tracing::info!(width, height, format = want.0, "vr: swapchain made");
-        shared.chain = Some(Chain { swapchain, images, width, height, format: want, released: false });
-    }
-    let chain = shared.chain.as_mut()?;
-    let index = chain.swapchain.acquire_image().ok()? as usize;
-    if chain.swapchain.wait_image(xr::Duration::from_nanos(100_000_000)).is_err() {
-        return None;
-    }
-    let image = chain.images.get(index)?.clone();
-    drop(guard);
-
-    // The head the camera of this frame was turned by; while the camera is
-    // not asked for (menus), the head now.
-    let live = now_us().saturating_sub(GIVEN_US.load(Ordering::Acquire)) < LIVE_US;
-    let (yaw, pitch) = match (live, *held(&GIVEN), *held(&HEAD)) {
-        (true, Some(given), _) => given,
-        (_, _, Some(head)) => (head.yaw, head.pitch),
-        (_, Some(given), None) => given,
-        _ => (0.0, 0.0),
-    };
-    let title = f32::from_bits(TITLE_FOV.load(Ordering::Relaxed));
-    let fov_degrees = FOV_OVERRIDE
-        .or_else(|| Some(title.to_degrees()).filter(|f| f.is_finite() && (10.0..=150.0).contains(f)))
-        .unwrap_or(DEFAULT_FOV_DEGREES);
-    let shown = Shown { yaw, pitch, fov_degrees, aspect: width as f32 / height.max(1) as f32 };
-    Some(Mirror { image, shown })
-}
-
-/// Releases the image of [`mirror_begin`], whose copy was submitted to the
-/// session's queue: the headset shows it from the next frame on.
-pub(crate) fn mirror_end(mirror: Mirror) {
-    let mut guard = held(&SHARED);
-    let Some(chain) = guard.as_mut().and_then(|s| s.chain.as_mut()) else {
-        return;
-    };
-    if chain.swapchain.release_image().is_ok() {
-        chain.released = true;
-        *held(&SHOWN) = Some(mirror.shown);
+        let projection = [0, 1].map(|i| {
+            xr::CompositionLayerProjectionView::new()
+                .pose(located[i].pose)
+                .fov(located[i].fov)
+                .sub_image(xr::SwapchainSubImage::new().swapchain(&swapchain).image_rect(rect(i as i32)).image_array_index(0))
+        });
+        let layer = xr::CompositionLayerProjection::new().space(&local).views(&projection);
+        stream.end(time, xr::EnvironmentBlendMode::OPAQUE, &[&layer]).map_err(|e| format!("end frame: {e}"))?;
     }
 }
 
@@ -569,22 +743,40 @@ mod tests {
         assert!(close(wrap(0.1), 0.1));
         assert!(close(wrap(std::f32::consts::TAU - 0.1), -0.1));
         assert!(close(wrap(-std::f32::consts::TAU + 0.1), 0.1));
-        // Head crossing +-pi: a small turn, not a full one.
         assert!(close(wrap(-3.1 - 3.1), std::f32::consts::TAU - 6.2));
     }
 
     #[test]
-    fn quad_matches_the_field_of_view() {
-        let size = quad_size(90.0, 16.0 / 9.0, 2.0);
-        assert!(close(size.height, 4.0));
-        assert!(close(size.width, 4.0 * 16.0 / 9.0));
+    fn camera_angles_read_the_back_row() {
+        // Looking along +Y, level: back is -Y.
+        let m = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let (heading, pitch) = camera_angles(&m).unwrap();
+        assert!(close(heading, std::f32::consts::FRAC_PI_2) && close(pitch, 0.0));
+        // Looking down 30 degrees along +X: back is (-cos, 0, sin).
+        let (s, c) = 0.5236f32.sin_cos();
+        let m = [[0.0; 4], [0.0; 4], [-c, 0.0, s, 0.0], [0.0; 4]];
+        let (heading, pitch) = camera_angles(&m).unwrap();
+        assert!(close(heading, 0.0) && close(pitch, -0.5236));
     }
 
     #[test]
-    fn eight_bit_back_buffers_get_srgb_swapchains() {
-        assert_eq!(xr_format(DXGI_FORMAT_R8G8B8A8_UNORM), DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-        assert_eq!(xr_format(DXGI_FORMAT_B8G8R8A8_UNORM), DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
-        assert_eq!(xr_format(DXGI_FORMAT_R16G16B16A16_FLOAT), DXGI_FORMAT_R16G16B16A16_FLOAT);
+    fn calibration_finds_the_pairing_whose_offset_holds_still() {
+        let mut c = Calibration::NEW;
+        // The head sweeps; the camera follows it one hand-out late, turned the other way, 1 rad apart.
+        let mut yaws: VecDeque<f32> = VecDeque::new();
+        for i in 0..200 {
+            let yaw = (i as f32 * 0.05).sin();
+            yaws.push_front(yaw);
+            yaws.truncate(8);
+            if yaws.len() < 2 {
+                continue;
+            }
+            let heading = -(yaws[1] - 1.0);
+            let list: Vec<f32> = yaws.iter().copied().collect();
+            c.camera(heading, 0.0, &list, i);
+        }
+        assert_eq!(c.sense, -1.0);
+        assert!(close(c.offset, 1.0), "offset {}", c.offset);
     }
 
     #[test]

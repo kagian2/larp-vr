@@ -92,14 +92,18 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 
 ### VR (head-tracked camera, fork only)
 
-Needs an OpenXR headset runtime set as active (Meta Quest Link / Air Link, Virtual Desktop VDXR, or SteamVR) and `openxr_loader.dll` from the [Khronos OpenXR SDK releases](https://github.com/KhronosGroup/OpenXR-SDK-Source/releases) (`openxr_loader_windows-*.zip` → `x64/bin/`) beside `bin\larp.exe`. Head turns drive the title's camera 1:1 through the look hook (build 1.0.2.1); the presented frame is shown as a flat screen in the headset. Use SDR output and keep larp's frame generation off.
+Needs an OpenXR headset runtime set as active (Meta Quest Link / Air Link, Virtual Desktop VDXR, or SteamVR) and `openxr_loader.dll` from the [Khronos OpenXR SDK releases](https://github.com/KhronosGroup/OpenXR-SDK-Source/releases) (`openxr_loader_windows-*.zip` → `x64/bin/`) beside `bin\larp.exe`. Keep DLSS or FSR on (they hand over the game's depth and camera), SDR output, and larp's frame generation off.
+
+How it works: head turns drive the game's camera 1:1 (look behind you and the camera turns behind); each game frame is made into a stereo pair from its depth and painted into a 360° panorama where its camera looked; the headset's own loop (a high-priority GPU queue, at the headset's refresh rate) composes each eye from the latest frame and the panorama for the eye's pose at that moment, so turning is smooth even at 60 fps and the edges show what was last seen there instead of black.
 
 | Variable | Values | Default | Effect |
 |---|---|---|---|
 | `LARP_VR` | `1` / `0` | `0` | Turns VR on. |
-| `LARP_VR_SCREEN` | `anchored` / `locked` | `anchored` | `anchored`: the screen stays where the head looked when the frame's camera was taken (reprojected between frames). `locked`: fixed in front of the eyes. |
-| `LARP_VR_FOV` | degrees `10`–`150` | the title's own with DLSS/FSR on (else `55`) | Vertical angle the screen fills. Must match the game's FOV for 1:1 motion. |
-| `LARP_VR_DISTANCE` | meters `0.3`–`50` | `2` | Stereo depth of the screen only. |
+| `LARP_VR_3D` | `1` / `0` | `1` | Stereo 3D from the game's depth; `0`: both eyes alike. |
+| `LARP_VR_3D_SCALE` | `0`–`20` | `1` | Depth strength: `1` life size; higher makes the world look smaller and deeper. |
+| `LARP_VR_RES` | `0.3`–`2` | `1` | Headset resolution, times the runtime's recommended. |
+| `LARP_VR_WORLD_DIM` | `0`–`1` | `0.85` | Brightness of the remembered surroundings (outside the current frame). |
+| `LARP_VR_FOV` | degrees `10`–`150` | the game's own with DLSS/FSR on (else `55`) | The game's vertical field of view, where the upscaler does not give it. |
 | `LARP_VR_PITCH` | `1` / `0` | `1` | `0`: only yaw follows the head; pitch stays on the stick. |
 | `LARP_VR_LOADER` | path | beside `larp.exe` | Where `openxr_loader.dll` is. |
 

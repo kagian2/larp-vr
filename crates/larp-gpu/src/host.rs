@@ -16904,23 +16904,15 @@ impl Host {
                 height,
                 format,
             );
-            let to_present = match &mirror {
+            let mut mirror = mirror;
+            let to_present = match &mut mirror {
                 Some(m) => {
                     let now = if overlay_shown { D3D12_RESOURCE_STATE_COPY_DEST } else { state };
                     if now != D3D12_RESOURCE_STATE_COPY_SOURCE {
                         list.ResourceBarrier(&[transition(&back, now, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                     }
-                    list.ResourceBarrier(&[transition(
-                        &m.image,
-                        D3D12_RESOURCE_STATE_RENDER_TARGET,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
-                    list.CopyResource(&m.image, &back);
-                    list.ResourceBarrier(&[transition(
-                        &m.image,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    )]);
+                    // Both eyes, in stereo from the title's depth (`crate::vrstereo`).
+                    crate::vr::record(&self.device, list, &back, m);
                     Some((D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT))
                 }
                 None => to_present,
@@ -16945,7 +16937,7 @@ impl Host {
                 }
             };
             if let Some(m) = mirror {
-                crate::vr::mirror_end(m);
+                crate::vr::mirror_end(&self.queues[crate::queues::GRAPHICS], m);
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);

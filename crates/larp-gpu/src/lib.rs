@@ -136,6 +136,7 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod vr;
+mod vrstereo;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
