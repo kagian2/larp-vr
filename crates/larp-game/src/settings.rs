@@ -90,7 +90,8 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::Vr(VrOption::Comfort) => Some("0.7"),
             Target::Vr(VrOption::Depth) => Some("1"),
-            Target::Vr(VrOption::Lean) | Target::Vr(VrOption::MenuScreen) | Target::Vr(VrOption::Wide) => Some("on"),
+            Target::Vr(VrOption::Lean) | Target::Vr(VrOption::MenuScreen) | Target::Vr(VrOption::Wide)
+            | Target::Vr(VrOption::HudPanel) => Some("on"),
         }
     }
 
@@ -130,6 +131,8 @@ pub enum VrOption {
     MenuScreen,
     /// The game's view widened to the headset's: 0 off, 1 on.
     Wide,
+    /// The game's interface on a panel of its own, not on the world: 0 off, 1 on.
+    HudPanel,
 }
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
@@ -509,6 +512,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_VR_FULL_VIEW"),
+    },
+    Setting {
+        key: "vr_hud_panel",
+        page: Page::Picture,
+        label: "VR: HUD on a panel",
+        about: "With a headset: the game's HUD floats on a panel in front of you instead of being painted on the world (the crosshair stays where you aim). Off: as on the monitor.",
+        target: Target::Vr(VrOption::HudPanel),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_VR_HUD_PANEL"),
     },
     Setting {
         key: "vr_lean",

@@ -16851,6 +16851,18 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            let overlay_shown = crate::overlay::shown();
+            // The finished picture goes to the headset's swapchain too
+            // (`crate::vr`); its interface planes then go apart from it.
+            let mut mirror = crate::vr::mirror_begin(
+                &self.device,
+                &self.queues[crate::queues::GRAPHICS],
+                width,
+                height,
+                format,
+                overlay_shown,
+            );
+            let hud_apart = mirror.is_some() && !over.is_empty() && crate::vr::hud_apart(overlay_shown);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();
@@ -16868,8 +16880,10 @@ impl Host {
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                 }
-                for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                if !hud_apart {
+                    for plane in &over {
+                        crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    }
                 }
             }
             let capture = crate::capture::wanted(frame)
@@ -16882,7 +16896,6 @@ impl Host {
                     }
                 })
                 .flatten();
-            let overlay_shown = crate::overlay::shown();
             let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
             if let Some((before, after)) = to_overlay {
                 debug_assert_eq!(before, state);
@@ -16896,15 +16909,6 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
-            // The finished picture into the headset's swapchain (`crate::vr`).
-            let mirror = crate::vr::mirror_begin(
-                &self.device,
-                &self.queues[crate::queues::GRAPHICS],
-                width,
-                height,
-                format,
-            );
-            let mut mirror = mirror;
             let to_present = match &mut mirror {
                 Some(m) => {
                     let now = if overlay_shown { D3D12_RESOURCE_STATE_COPY_DEST } else { state };
@@ -16913,7 +16917,24 @@ impl Host {
                     }
                     // Both eyes, in stereo from the title's depth (`crate::vrstereo`).
                     crate::vr::record(&self.device, list, &back, m);
-                    Some((D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT))
+                    if hud_apart {
+                        // The interface apart for the headset, then over the
+                        // window's picture as ever.
+                        let planes: Vec<(&ID3D12Resource, DXGI_FORMAT)> =
+                            over.iter().map(|plane| (&plane.0.texture, plane.1)).collect();
+                        crate::vr::record_hud(self, list, m, &planes, [width, height], format);
+                        list.ResourceBarrier(&[transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        )]);
+                        for (plane, viewed) in &planes {
+                            crate::planes::record(self, list, &back, [width, height], format, plane, *viewed, true);
+                        }
+                        Some((D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT))
+                    } else {
+                        Some((D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT))
+                    }
                 }
                 None => to_present,
             };

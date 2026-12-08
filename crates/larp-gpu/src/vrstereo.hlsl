@@ -16,7 +16,10 @@
 // 2 compose (the headset's frame loop, at its own rate): each eye's pixel looks along its ray (the eye's
 //   pose and field of view now); inside the last frame's camera it shows that frame's eye, outside it the
 //   panorama, the seam feathered. Turning the head between the title's frames turns the world, not the
-//   picture: rotational reprojection at the headset's rate.
+//   picture: rotational reprojection at the headset's rate. The game's interface (its own plane, apart
+//   from the picture the eyes are made of) goes over it: its middle (the crosshair, markers near it) where
+//   the frame looked, so it stays on what it marks; the rest on a panel floating in front of the player
+//   at about 1.8 m, which follows the head lazily. On the flat screen, over the screen.
 //
 // Directions: yaw a positive to the left about +Y (up), pitch b positive up; forward is -Z. Ry(a) and Rx(b)
 // as in `vr.rs` (`from_yaw_pitch`).
@@ -175,7 +178,19 @@ cbuffer Constants : register(b0)
     float dim;       // the panorama's brightness (what it shows is older)
     float vignette;  // 0-1: the view's edges darkened while the stick turns the player (comfort)
     uint screen;     // the frame is a flat screen standing in the room (yaw, pitch in the room's directions)
+    uint hud_on;     // the interface is given (t2)
+    float4 hud_view; // its panel: yaw, pitch (the room's directions), half its size as tangents
+    float hud_shift; // the tangent each eye sees the panel moved by (half the eyes' distance over its distance)
 };
+
+// The part of the interface (as a part of half the screen) kept where the frame looked.
+#define HUD_MIDDLE 0.22
+
+Texture2D<float4> hud : register(t2);
+
+// Premultiplied, over.
+float3 over(float3 under, float4 top) { return under * (1.0 - top.a) + top.rgb; }
+float2 screen_uv(float2 t) { return float2(0.5 + 0.5 * t.x, 0.5 - 0.5 * t.y); }
 
 Texture2D<float4> frames : register(t0);
 Texture2D<float4> pano : register(t1);
@@ -211,6 +226,27 @@ void main(uint3 id : SV_DispatchThreadID)
             const float u = (eye * half_w + clamp(0.5 + 0.5 * t.x, 0.5 / half_w, 1.0 - 0.5 / half_w) * half_w) / fw;
             const float3 now = frames.SampleLevel(linearClamp, float2(u, 0.5 - 0.5 * t.y), 0).rgb;
             color = lerp(color, now, saturate(edge / (screen != 0u ? 0.004 : 0.03)));
+        }
+    }
+    if (hud_on != 0u && tan_h > 0.0) {
+        const float3 p = in_frame(screen != 0u ? room : d, yaw, pitch);
+        const float2 t = p.xy / float2(tan_h, tan_v);
+        const bool inside = p.z > 0.0 && abs(t.x) < 1.0 && abs(t.y) < 1.0;
+        if (screen != 0u) {
+            if (inside) {
+                color = over(color, hud.SampleLevel(linearClamp, screen_uv(t), 0));
+            }
+        } else {
+            if (inside && length(t) < HUD_MIDDLE) {
+                color = over(color, hud.SampleLevel(linearClamp, screen_uv(t), 0));
+            }
+            const float3 q = in_frame(room, hud_view.x, hud_view.y);
+            float2 s = q.xy;
+            s.x -= eye == 0u ? hud_shift : -hud_shift;
+            s /= hud_view.zw;
+            if (q.z > 0.0 && abs(s.x) < 1.0 && abs(s.y) < 1.0 && length(s) >= HUD_MIDDLE) {
+                color = over(color, hud.SampleLevel(linearClamp, screen_uv(s), 0));
+            }
         }
     }
     if (vignette > 0.0) {

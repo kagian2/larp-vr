@@ -438,6 +438,8 @@
     "setting.vr_depth.label": "VR: 3D depth",
     "setting.vr_full_view.about": "With a headset: the game draws as wide as the headset shows, so the world is live all around your view, not a window. Off: the game's own field of view.",
     "setting.vr_full_view.label": "VR: full field of view",
+    "setting.vr_hud_panel.about": "With a headset: the game's HUD floats on a panel in front of you instead of being painted on the world (the crosshair stays where you aim). Off: as on the monitor.",
+    "setting.vr_hud_panel.label": "VR: HUD on a panel",
     "setting.vr_lean.about": "With a headset: moving your head sideways or up and down moves the view a little, as in the world.",
     "setting.vr_lean.label": "VR: lean and duck",
     "setting.vr_menu_screen.about": "With a headset: menus, the map and cutscenes show on a flat screen in front of you instead of around you.",

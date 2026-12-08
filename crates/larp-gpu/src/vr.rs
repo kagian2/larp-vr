@@ -39,7 +39,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use crate::vrstereo::{Eye, Scene, View};
+use crate::vrstereo::{Eye, HudPanel, Scene, View};
 
 /// The title's camera counts as known while it was read this recently.
 const CAMERA_US: u64 = 250_000;
@@ -78,6 +78,7 @@ static DEPTH_SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0
 static LEAN_ON: AtomicBool = AtomicBool::new(true);
 static MENU_SCREEN: AtomicBool = AtomicBool::new(true);
 static WIDE: AtomicBool = AtomicBool::new(true);
+static HUD_APART: AtomicBool = AtomicBool::new(true);
 
 fn comfort_strength() -> f32 {
     f32::from_bits(COMFORT.load(Ordering::Relaxed))
@@ -105,6 +106,23 @@ pub fn ask_lean(on: Option<bool>) {
 /// The settings' full-field-of-view switch (`None`: on).
 pub fn ask_wide(on: Option<bool>) {
     WIDE.store(on.unwrap_or(true), Ordering::Relaxed);
+}
+
+/// The settings' interface-panel switch (`None`: on).
+pub fn ask_hud_panel(on: Option<bool>) {
+    HUD_APART.store(on.unwrap_or(true), Ordering::Relaxed);
+}
+
+/// Whether the head alone pitches the camera (`LARP_VR_PITCH` on, the headset tracking): the stick's
+/// up and down is then left out, as in VR games, so the horizon stays where the eyes see it.
+pub fn head_pitches() -> bool {
+    *WANTED && *PITCH && RUNNING.load(Ordering::Relaxed)
+}
+
+/// Whether this present gives the headset the game's interface apart from its picture (the headset shows,
+/// the option is on, the layer's own panel is not over the frame).
+pub(crate) fn hud_apart(overlay_shown: bool) -> bool {
+    *WANTED && RUNNING.load(Ordering::Acquire) && HUD_APART.load(Ordering::Relaxed) && !overlay_shown
 }
 
 /// The settings' menu-screen switch (`None`: on).
@@ -420,9 +438,9 @@ fn menu_now() -> bool {
 
 /// The flat screen's view, in the room's directions: where the head looked when it came up, level, about
 /// 76 degrees wide; `None` while the game shows around the player.
-fn screen_view(aspect: f32) -> Option<View> {
+fn screen_view(aspect: f32, overlay: bool) -> Option<View> {
     let mut screen = held(&SCREEN_YAW);
-    if !menu_now() {
+    if !menu_now() && !overlay {
         *screen = None;
         return None;
     }
@@ -439,6 +457,13 @@ fn screen_view(aspect: f32) -> Option<View> {
 // reports. Those calls get a wider one: the tangent scaled so the usual view fills the headset's height
 // (a zoom stays a zoom), which the title's matrices and culling then follow. A caller widened whose wider
 // field of view never reaches the frame is given up. Nothing while a menu shows or the option is off.
+
+/// The interface's panel: half its width as a tangent (about 60 degrees wide), its distance (meters), how
+/// far below the eyes' line it floats and how far the head looks off it before it follows (radians).
+const HUD_TAN: f32 = 0.58;
+const HUD_DISTANCE: f32 = 1.8;
+const HUD_BELOW: f32 = 0.08;
+const HUD_SLACK: f32 = 0.30;
 
 /// The headset's vertical field of view, degrees, with a margin for the head's turn between frames.
 static HEADSET_FOV: AtomicU32 = AtomicU32::new(0x42C8_0000); // 100.0
@@ -554,6 +579,8 @@ struct Published {
     offset: f32,
     /// The frame is the flat screen's (its view in the room's directions).
     screen: bool,
+    /// The frame's interface was drawn apart.
+    hud: bool,
     written: u64,
 }
 
@@ -591,6 +618,7 @@ pub(crate) struct Mirror {
     view: View,
     offset: f32,
     screen: bool,
+    hud: bool,
     /// [`record`] wrote the frame.
     recorded: bool,
 }
@@ -604,6 +632,7 @@ pub(crate) fn mirror_begin(
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    overlay: bool,
 ) -> Option<Mirror> {
     if !*WANTED {
         return None;
@@ -631,8 +660,8 @@ pub(crate) fn mirror_begin(
     }
     let aspect = width as f32 / height.max(1) as f32;
     let (view, offset) = frame_view(aspect);
-    let (view, screen) = screen_view(aspect).map_or((view, false), |v| (v, true));
-    Some(Mirror { scene, frame, view, offset, screen, recorded: false })
+    let (view, screen) = screen_view(aspect, overlay).map_or((view, false), |v| (v, true));
+    Some(Mirror { scene, frame, view, offset, screen, hud: false, recorded: false })
 }
 
 /// Records the present's passes on `list` from `back` (in `COPY_SOURCE`, left so).
@@ -660,6 +689,27 @@ pub(crate) unsafe fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandL
     }
 }
 
+/// After [`record`]: the game's interface planes (texture, format to view it as) drawn apart for the
+/// headset, as the window shows them on a picture of `size` and `format` (the back buffer's).
+///
+/// # Safety
+/// As [`record`]; the planes are readable by a pixel shader.
+pub(crate) unsafe fn record_hud(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    mirror: &mut Mirror,
+    planes: &[(&ID3D12Resource, DXGI_FORMAT)],
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+) {
+    if !mirror.recorded || planes.is_empty() {
+        return;
+    }
+    // SAFETY: forwarded.
+    unsafe { crate::vrstereo::record_hud(host, list, &mirror.scene, mirror.frame, planes, size, format) };
+    mirror.hud = true;
+}
+
 /// After the list of [`record`] was submitted to `queue`: the frame goes to the headset.
 pub(crate) fn mirror_end(queue: &ID3D12CommandQueue, mirror: Mirror) {
     let Some(fences) = FENCES.get() else { return };
@@ -678,6 +728,7 @@ pub(crate) fn mirror_end(queue: &ID3D12CommandQueue, mirror: Mirror) {
             view: mirror.view,
             offset: mirror.offset,
             screen: mirror.screen,
+            hud: mirror.hud,
             written: value,
         });
 }
@@ -883,6 +934,8 @@ fn run(device: &ID3D12Device) -> Result<(), String> {
     let mut comfort = (0.0f32, now_us(), 0.0f32);
     // Where the neck rests in the room (the lean is measured from it; it follows slowly).
     let mut rest: Option<[f32; 3]> = None;
+    // Where the interface's panel floats (room yaw, pitch); it follows the head lazily.
+    let mut panel: Option<(f32, f32)> = None;
     loop {
         while let Some(event) = instance.poll_event(&mut events).map_err(|e| format!("events: {e}"))? {
             match event {
@@ -902,6 +955,7 @@ fn run(device: &ID3D12Device) -> Result<(), String> {
                 xr::Event::ReferenceSpaceChangePending(change) => {
                     RECENTRED.store(true, Ordering::Release);
                     rest = None;
+                    panel = None;
                     if change.pose_valid() {
                         // The new room's yaw is the old one's less the turn between them.
                         let jump = yaw_pitch(change.pose_in_previous_space().orientation).0;
@@ -1013,6 +1067,17 @@ fn run(device: &ID3D12Device) -> Result<(), String> {
                 *DIM,
                 comfort.2,
                 published.screen,
+                published.hud.then(|| {
+                    let head = held(&HEAD).unwrap_or_default();
+                    let (yaw, pitch) = panel.get_or_insert((head.yaw, head.pitch - HUD_BELOW));
+                    let (dy, dp) = (wrap(head.yaw - *yaw), head.pitch - HUD_BELOW - *pitch);
+                    // Still within a comfortable look of it: it stays; past that, it glides after the head.
+                    let pull = if dy.hypot(dp) > HUD_SLACK { (dt * 3.0).min(1.0) } else { (dt * 0.3).min(1.0) };
+                    *yaw = wrap(*yaw + dy * pull);
+                    *pitch += dp * pull;
+                    let ipd = f32::from_bits(IPD.load(Ordering::Relaxed));
+                    HudPanel { yaw: *yaw, pitch: *pitch, tan_h: HUD_TAN, tan_v: HUD_TAN * 9.0 / 16.0, shift: 0.5 * ipd / HUD_DISTANCE }
+                }),
             )
             .ok_or("the headset's passes")?;
             list.ResourceBarrier(&[

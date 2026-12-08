@@ -25,9 +25,9 @@ use crate::dlssfg::Dispatched;
 use crate::host::{HostList, transition};
 
 const SOURCE: &str = include_str!("vrstereo.hlsl");
-const CONSTANTS: u32 = 20;
+const CONSTANTS: u32 = 28;
 /// Descriptors in a table: t0, t1, u0, u1.
-const TABLE: u32 = 4;
+const TABLE: u32 = 5;
 /// Tables per user of the heap (the present's passes, the headset's loop), each a ring.
 const RING: u32 = 32;
 
@@ -91,7 +91,7 @@ pub(crate) fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RES
     }
 }
 
-/// Root constants of any pass: 20 dwords, each pass reading its own layout.
+/// Root constants of any pass: 28 dwords, each pass reading its own layout.
 #[derive(Clone, Copy, Default)]
 struct Words([u32; CONSTANTS as usize]);
 
@@ -204,7 +204,7 @@ impl Passes {
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: at,
         };
-        let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 2)];
+        let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 3)];
         let params = [
             crate::host::root_param_constants(0, CONSTANTS),
             D3D12_ROOT_PARAMETER {
@@ -281,13 +281,13 @@ impl Passes {
         }
     }
 
-    /// A table of `ring` (0: the present's, 1: the headset loop's) with t0, t1, u0, u1 as given (a `None`
-    /// texture is a null view of that format).
+    /// A table of `ring` (0: the present's, 1: the headset loop's) with t0 to t2, u0, u1 as given (a
+    /// `None` texture is a null view of that format).
     fn table(
         &self,
         device: &ID3D12Device,
         ring: usize,
-        srvs: [(Option<&ID3D12Resource>, DXGI_FORMAT); 2],
+        srvs: [(Option<&ID3D12Resource>, DXGI_FORMAT); 3],
         uavs: [(Option<&ID3D12Resource>, DXGI_FORMAT); 2],
     ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         let index = self.next[ring].fetch_add(1, std::sync::atomic::Ordering::Relaxed) % RING + ring as u32 * RING;
@@ -312,7 +312,7 @@ impl Passes {
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
             };
             // SAFETY: as above.
-            unsafe { device.CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), cpu(2 + at as u32)) };
+            unsafe { device.CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), cpu(3 + at as u32)) };
         }
         D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + u64::from(slot * self.step) }
     }
@@ -352,6 +352,9 @@ pub(crate) struct Scene {
     pub(crate) eye: [u32; 2],
     frames: [ID3D12Resource; 2],
     pano: ID3D12Resource,
+    /// The game's interface (its own display plane: HUD, menus, map) of each frame, drawn as the window
+    /// shows it, for the headset to lay apart from the world; the back buffer's size and format.
+    huds: [ID3D12Resource; 2],
     /// The present's copy of the back buffer, and its format.
     picture: ID3D12Resource,
     format: DXGI_FORMAT,
@@ -367,10 +370,13 @@ impl Scene {
         let shared = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
         let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
         let frame = || make(device, &texture_desc([eye[0] * 2, eye[1]], rgba, shared), D3D12_RESOURCE_STATE_COMMON);
+        let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        let hud = || make(device, &texture_desc(eye, format, target), D3D12_RESOURCE_STATE_COMMON);
         Some(Scene {
             eye,
             frames: [frame()?, frame()?],
             pano: make(device, &texture_desc(PANO, rgba, shared), D3D12_RESOURCE_STATE_COMMON)?,
+            huds: [hud()?, hud()?],
             picture: make(device, &texture_desc(eye, format, D3D12_RESOURCE_FLAG_NONE), REST)?,
             format,
         })
@@ -442,13 +448,18 @@ pub(crate) unsafe fn record_present(
     let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
     let depth_view = depth.map_or((None, DXGI_FORMAT_R32_FLOAT), |d| (Some(&d.texture), d.made_for.2));
     let stereo_table =
-        passes.table(device, 0, [(Some(&scene.picture), scene.format), depth_view], [(Some(&scene.frames[into]), rgba), (None, rgba)]);
+        passes.table(
+        device,
+        0,
+        [(Some(&scene.picture), scene.format), depth_view, (None, rgba)],
+        [(Some(&scene.frames[into]), rgba), (None, rgba)],
+    );
     let mut world = Words::default();
     world.put(0, &[view.yaw, view.pitch, view.tan_h, view.tan_v]);
     let world_table = passes.table(
         device,
         0,
-        [(Some(&scene.picture), scene.format), (None, DXGI_FORMAT_R32_FLOAT)],
+        [(Some(&scene.picture), scene.format), (None, DXGI_FORMAT_R32_FLOAT), (None, rgba)],
         [(None, rgba), (Some(&scene.pano), rgba)],
     );
     // SAFETY: the caller's open list and states; the picture at rest between lists; the scene's shared
@@ -463,6 +474,52 @@ pub(crate) unsafe fn record_present(
         }
     }
     Some(stereo)
+}
+
+/// Where the interface's panel floats, in the room's directions: its middle's yaw and pitch, half its
+/// size as tangents, and how far apart the eyes see it (the tangent of half the eyes' distance over its
+/// distance).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HudPanel {
+    pub(crate) yaw: f32,
+    pub(crate) pitch: f32,
+    pub(crate) tan_h: f32,
+    pub(crate) tan_v: f32,
+    pub(crate) shift: f32,
+}
+
+/// Draws the game's interface planes (`planes`: texture and the format to view it as) into `scene`'s
+/// interface of frame `into`, as the window shows them over a cleared picture of `size` and `format`.
+///
+/// # Safety
+/// `list` is open on the host's graphics queue; the planes are readable by a pixel shader; nothing reads
+/// that interface until the list has run.
+pub(crate) unsafe fn record_hud(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    scene: &Scene,
+    into: usize,
+    planes: &[(&ID3D12Resource, DXGI_FORMAT)],
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+) {
+    let hud = &scene.huds[into];
+    // SAFETY: the caller's open list; ours, shared, at rest in common between lists.
+    unsafe {
+        list.ResourceBarrier(&[transition(hud, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        let view = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: read_format(format),
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let target = host.rtv(0, Some(hud), Some(&view));
+        list.ClearRenderTargetView(target, &[0.0; 4], None);
+    }
+    for (plane, viewed) in planes {
+        crate::planes::record(host, list, hud, size, format, plane, *viewed, true);
+    }
+    // SAFETY: as above.
+    unsafe { list.ResourceBarrier(&[transition(hud, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON)]) };
 }
 
 /// One eye for [`record_compose`]: its orientation in the room (x, y, z, w) and its field of view's
@@ -493,6 +550,7 @@ pub(crate) unsafe fn record_compose(
     dim: f32,
     vignette: f32,
     screen: bool,
+    hud: Option<HudPanel>,
 ) -> Option<()> {
     let passes = passes(device)?;
     let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -500,7 +558,12 @@ pub(crate) unsafe fn record_compose(
     let view = frame.map(|f| f.1).unwrap_or_default();
     for (index, eye) in eyes.iter().enumerate() {
         let table =
-            passes.table(device, 1, [(Some(frames), rgba), (Some(&scene.pano), rgba)], [(Some(output), rgba), (None, rgba)]);
+            passes.table(
+                device,
+                1,
+                [(Some(frames), rgba), (Some(&scene.pano), rgba), (hud.map(|_| &scene.huds[frame.map_or(0, |f| f.0)]), scene.format)],
+                [(Some(output), rgba), (None, rgba)],
+            );
         let mut words = Words::default();
         words.put(0, &eye.orientation);
         words.put(4, &eye.tans);
@@ -510,6 +573,10 @@ pub(crate) unsafe fn record_compose(
         words.0[15] = size[1];
         words.put(16, &[dim, vignette]);
         words.0[18] = u32::from(screen);
+        if let Some(h) = hud {
+            words.0[19] = 1;
+            words.put(20, &[h.yaw, h.pitch, h.tan_h, h.tan_v, h.shift]);
+        }
         // SAFETY: the caller's open list; the scene shared; the output in unordered access.
         unsafe { passes.run(list, COMPOSE, &words, table, [size[0].div_ceil(8), size[1].div_ceil(8)]) };
     }

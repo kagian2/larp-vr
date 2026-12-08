@@ -291,7 +291,9 @@ fn head_look(block: usize, last: u64) {
         let cur_h = heading_ptr.read_unaligned();
         let cur_p = pitch_ptr.read_unaligned();
         heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
-        pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
+        // The head alone pitches the camera in VR: the stick's up and down is left out.
+        let stick_p = if larp_gpu::vr::head_pitches() { 0.0 } else { cur_p };
+        pitch_ptr.write_unaligned(if stick_p.is_finite() { stick_p + dp } else { dp });
         let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
         (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
         (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
