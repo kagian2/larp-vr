@@ -339,7 +339,8 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        // With a headset the picture spreads over its whole view: quality, not performance, by default.
+        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(if larp_gpu::vr::wanted() { 2.0 / 3.0 } else { 0.5 })),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),

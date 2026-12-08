@@ -105,14 +105,54 @@ impl Words {
 
 // ------------------------------------------------------------------ depth --
 
-/// Our copy of the last dispatched frame's depth, and what reads it.
+/// Depth copies in flight: a frame's dispatch may be recorded before the frame before it is presented.
+const DEPTHS: usize = 4;
+
+/// Our copies of the dispatched frames' depth, used in turn.
 struct Depth {
-    texture: ID3D12Resource,
-    /// The title's texture's width, height and format, the copy's too.
+    textures: Vec<ID3D12Resource>,
+    /// The title's texture's width, height and format, the copies' too.
     made_for: (u64, u32, DXGI_FORMAT),
+    next: usize,
+}
+
+/// What a frame's dispatch leaves for its present: its camera (`crate::vr::FrameCamera`), the depth
+/// copy it wrote, the part of it in use, its planes and whether it is inverted.
+#[derive(Clone, Copy)]
+pub(crate) struct FrameInputs {
+    pub(crate) camera: Option<crate::vr::FrameCamera>,
+    depth: Option<usize>,
     render: [u32; 2],
     planes: [f32; 2],
     inverted: bool,
+    /// Its vertical field of view, radians.
+    pub(crate) fov: f32,
+}
+
+/// Inputs by the title list their dispatch was recorded into, until it is submitted; then the last
+/// submitted, until a present takes it (as `crate::dlssfg` pairs its own).
+static PENDING: Mutex<Vec<(usize, FrameInputs)>> = Mutex::new(Vec::new());
+static SUBMITTED: Mutex<Option<FrameInputs>> = Mutex::new(None);
+
+/// The title submits `lists`, in this order: a dispatch among them is the next present's frame.
+pub(crate) fn submitted(lists: &[crate::object::This]) {
+    if !crate::vr::wanted() {
+        return;
+    }
+    let mut pending = held(&PENDING);
+    if pending.is_empty() {
+        return;
+    }
+    for &list in lists {
+        if let Some(i) = pending.iter().position(|(key, _)| *key == list as usize) {
+            *held(&SUBMITTED) = Some(pending.remove(i).1);
+        }
+    }
+}
+
+/// The inputs of the frame this present shows, if its dispatch was seen.
+pub(crate) fn take_submitted() -> Option<FrameInputs> {
+    held(&SUBMITTED).take()
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -122,18 +162,33 @@ static DEPTH: Mutex<Option<Depth>> = Mutex::new(None);
 
 /// At the title's upscaler dispatch on `list` (a title thread): its camera for the headset, and its depth
 /// copied for the next present's stereo.
-pub(crate) fn dispatched(list: &HostList, d: &Dispatched) {
+pub(crate) fn dispatched(list: &HostList, title_list: crate::object::This, d: &Dispatched) {
     if !crate::vr::wanted() {
         return;
     }
-    if let Some(camera) = crate::dlssfg::camera_here() {
-        crate::vr::frame_camera(&camera.matrix);
+    let camera = crate::dlssfg::camera_here().and_then(|camera| crate::vr::frame_camera(&camera.matrix));
+    let mut inputs =
+        FrameInputs { camera, depth: None, render: d.render, planes: d.planes, inverted: d.depth_inverted, fov: d.fov };
+    let pend = |inputs: FrameInputs| {
+        let mut pending = held(&PENDING);
+        pending.retain(|(key, _)| *key != title_list as usize);
+        if pending.len() >= 8 {
+            pending.remove(0);
+        }
+        pending.push((title_list as usize, inputs));
+    };
+    let copied = copy_depth(list, d);
+    inputs.depth = copied;
+    pend(inputs);
+}
+
+/// The dispatch's depth into the next of our copies, on `list`; which one.
+fn copy_depth(list: &HostList, d: &Dispatched) -> Option<usize> {
+    if !crate::vr::stereo_wanted() && !crate::vr::lean_wanted() {
+        return None;
     }
-    if !crate::vr::stereo_wanted() {
-        return;
-    }
-    let Some(depth) = crate::resource::host_resource(d.depth) else { return };
-    let Some(host) = crate::host::host() else { return };
+    let depth = crate::resource::host_resource(d.depth)?;
+    let host = crate::host::host()?;
     // SAFETY: a live resource.
     let desc = unsafe { depth.GetDesc() };
     let key = (desc.Width, desc.Height, desc.Format);
@@ -142,26 +197,30 @@ pub(crate) fn dispatched(list: &HostList, d: &Dispatched) {
         let mut like = desc;
         like.Alignment = 0;
         like.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-        let Some(texture) = make(&host.device, &like, REST) else {
+        let textures: Option<Vec<ID3D12Resource>> = (0..DEPTHS).map(|_| make(&host.device, &like, REST)).collect();
+        let Some(textures) = textures else {
             *slot = None;
-            return;
+            return None;
         };
         if let Some(old) = slot.take() {
-            crate::host::retire(old.texture);
+            crate::host::retire(old.textures);
         }
         tracing::info!(width = key.0, height = key.1, format = key.2.0, "vr: stereo from the title's depth");
-        *slot = Some(Depth { texture, made_for: key, render: d.render, planes: d.planes, inverted: d.depth_inverted });
+        *slot = Some(Depth { textures, made_for: key, next: 0 });
     }
-    let Some(ours) = slot.as_mut() else { return };
-    (ours.render, ours.planes, ours.inverted) = (d.render, d.planes, d.depth_inverted);
+    let ours = slot.as_mut()?;
+    let index = ours.next;
+    ours.next = (ours.next + 1) % DEPTHS;
+    let texture = &ours.textures[index];
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     // SAFETY: an open host list; the title's depth in a layout a copy reads (as `crate::dlssfg`); ours at rest.
     unsafe {
-        list.list.ResourceBarrier(&[transition(&ours.texture, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-        list.list.CopyResource(&ours.texture, depth);
-        list.list.ResourceBarrier(&[transition(&ours.texture, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
+        list.list.ResourceBarrier(&[transition(texture, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        list.list.CopyResource(texture, depth);
+        list.list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
     }
+    Some(index)
 }
 
 // ----------------------------------------------------------------- passes --
@@ -407,6 +466,8 @@ pub(crate) struct View {
     pub(crate) pitch: f32,
     pub(crate) tan_h: f32,
     pub(crate) tan_v: f32,
+    /// Its turn about where it looks (radians; its right side up positive).
+    pub(crate) roll: f32,
 }
 
 /// Records the present's passes on `list`: `back` (the scene's eye size and format, in `COPY_SOURCE`, left
@@ -427,26 +488,32 @@ pub(crate) unsafe fn record_present(
     vectors: [f32; 4],
     view: View,
     paint_world: bool,
+    inputs: Option<FrameInputs>,
 ) -> Option<bool> {
     let passes = passes(device)?;
     let [width, height] = scene.eye;
-    let depth = held(&DEPTH);
-    let depth = depth.as_ref();
+    let slot = held(&DEPTH);
+    // The frame's own depth copy; without its dispatch seen, none (a picture of another frame's depth
+    // tears at every edge).
+    let depth = slot
+        .as_ref()
+        .zip(inputs)
+        .and_then(|(s, i)| Some((s.textures.get(i.depth?)?, i.render, i.planes, i.inverted, s.made_for.2)));
     let most = vectors[0].hypot(vectors[1]).max(vectors[2].hypot(vectors[3]));
     let stereo = depth.is_some() && most > 0.0;
 
     let mut words = Words::default();
-    let rsz = depth.map_or([1, 1], |d| [d.render[0].max(1), d.render[1].max(1)]);
+    let rsz = depth.map_or([1, 1], |d| [d.1[0].max(1), d.1[1].max(1)]);
     words.0[..4].copy_from_slice(&[width, height, rsz[0], rsz[1]]);
     words.put(4, &vectors);
     words.put(8, &[
         (most / 0.5).clamp(1.0, width as f32 / 16.0),
-        depth.map_or(0.1, |d| d.planes[0]),
-        depth.map_or(1000.0, |d| d.planes[1]),
+        depth.map_or(0.1, |d| d.2[0]),
+        depth.map_or(1000.0, |d| d.2[1]),
     ]);
-    words.0[11] = if stereo { 0 } else { F_NO_DEPTH } | if depth.is_some_and(|d| d.inverted) { F_DEPTH_INVERTED } else { 0 };
+    words.0[11] = if stereo { 0 } else { F_NO_DEPTH } | if depth.is_some_and(|d| d.3) { F_DEPTH_INVERTED } else { 0 };
     let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
-    let depth_view = depth.map_or((None, DXGI_FORMAT_R32_FLOAT), |d| (Some(&d.texture), d.made_for.2));
+    let depth_view = depth.map_or((None, DXGI_FORMAT_R32_FLOAT), |d| (Some(d.0), d.4));
     let stereo_table =
         passes.table(
         device,
@@ -455,7 +522,7 @@ pub(crate) unsafe fn record_present(
         [(Some(&scene.frames[into]), rgba), (None, rgba)],
     );
     let mut world = Words::default();
-    world.put(0, &[view.yaw, view.pitch, view.tan_h, view.tan_v]);
+    world.put(0, &[view.yaw, view.pitch, view.tan_h, view.tan_v, view.roll]);
     let world_table = passes.table(
         device,
         0,
@@ -577,6 +644,7 @@ pub(crate) unsafe fn record_compose(
             words.0[19] = 1;
             words.put(20, &[h.yaw, h.pitch, h.tan_h, h.tan_v, h.shift]);
         }
+        words.put(25, &[view.roll]);
         // SAFETY: the caller's open list; the scene shared; the output in unordered access.
         unsafe { passes.run(list, COMPOSE, &words, table, [size[0].div_ceil(8), size[1].div_ceil(8)]) };
     }

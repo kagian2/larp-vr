@@ -272,7 +272,10 @@ fn head_look(block: usize, last: u64) {
         if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
             (h, p)
         } else {
-            let Some((h, p)) = larp_gpu::vr::take_head_delta(fresh, crate::firstperson::on()) else {
+            // The title's own heading change in this hand-out (the stick's), before the head's.
+            // SAFETY: `block` is the live `LookInputBlock` its callee just filled.
+            let stick = unsafe { (block as *const u8).cast::<f32>().read_unaligned() };
+            let Some((h, p)) = larp_gpu::vr::take_head_delta(fresh, crate::firstperson::on(), stick) else {
                 return;
             };
             *latch = (block, now, h, p);

@@ -335,6 +335,7 @@ fn submit_cut(this: This, lists: &[This]) {
     // generation goes by, whether its list runs now or is held at a wait:
     // the present runs what the queues still hold before it shows anything.
     crate::dlssfg::submitted(lists);
+    crate::vrstereo::submitted(lists);
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
         static SEEN: AtomicU64 = AtomicU64::new(0);

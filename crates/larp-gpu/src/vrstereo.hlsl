@@ -37,12 +37,15 @@ float3 rx(float3 v, float b)
     const float c = cos(b), s = sin(b);
     return float3(v.x, v.y * c - v.z * s, v.y * s + v.z * c);
 }
-// Of a world direction, its place in the frame whose camera looks at (yaw, pitch): (x, y) on the image
+// Of a world direction, its place in the frame whose camera looks at (yaw, pitch), turned by roll about
+// where it looks (its right side up positive): (x, y) on the image
 // plane in tangents, and whether it is in front.
-float3 in_frame(float3 d, float yaw, float pitch)
+float3 in_frame(float3 d, float yaw, float pitch, float roll)
 {
     const float3 q = rx(ry(d, -yaw), -pitch);
-    return float3(q.x / max(-q.z, 1e-6), q.y / max(-q.z, 1e-6), q.z < 0.0 ? 1.0 : 0.0);
+    const float c = cos(roll), s = sin(roll);
+    const float2 r = float2(q.x * c + q.y * s, q.y * c - q.x * s);
+    return float3(r.x / max(-q.z, 1e-6), r.y / max(-q.z, 1e-6), q.z < 0.0 ? 1.0 : 0.0);
 }
 float2 pano_uv(float3 d)
 {
@@ -138,6 +141,7 @@ cbuffer Constants : register(b0)
     float pitch;
     float tan_h;   // half its field of view, as tangents
     float tan_v;
+    float roll;    // its turn about where it looks
 };
 
 Texture2D<float4> picture : register(t0);
@@ -154,7 +158,7 @@ void main(uint3 id : SV_DispatchThreadID)
     const float lon = (0.5 - (id.x + 0.5) / w) * 6.28318530718;
     const float lat = (0.5 - (id.y + 0.5) / h) * 3.14159265359;
     const float3 d = float3(-sin(lon) * cos(lat), sin(lat), -cos(lon) * cos(lat));
-    const float3 p = in_frame(d, yaw, pitch);
+    const float3 p = in_frame(d, yaw, pitch, roll);
     const float2 t = p.xy / float2(tan_h, tan_v);
     if (p.z == 0.0 || abs(t.x) >= 1.0 || abs(t.y) >= 1.0) {
         return;
@@ -181,6 +185,7 @@ cbuffer Constants : register(b0)
     uint hud_on;     // the interface is given (t2)
     float4 hud_view; // its panel: yaw, pitch (the room's directions), half its size as tangents
     float hud_shift; // the tangent each eye sees the panel moved by (half the eyes' distance over its distance)
+    float roll;      // the last frame's camera's turn about where it looked
 };
 
 // The part of the interface (as a part of half the screen) kept where the frame looked.
@@ -216,7 +221,7 @@ void main(uint3 id : SV_DispatchThreadID)
     // Around a flat screen, the world faintly (it is not moving with the screen's picture).
     float3 color = pano.SampleLevel(linearWrap, pano_uv(d), 0).rgb * dim * (screen != 0u ? 0.2 : 1.0);
     if (tan_h > 0.0) {
-        const float3 p = in_frame(screen != 0u ? room : d, yaw, pitch);
+        const float3 p = in_frame(screen != 0u ? room : d, yaw, pitch, roll);
         const float2 t = p.xy / float2(tan_h, tan_v);
         const float edge = 1.0 - max(abs(t.x), abs(t.y));
         if (p.z > 0.0 && edge > 0.0) {
@@ -229,7 +234,7 @@ void main(uint3 id : SV_DispatchThreadID)
         }
     }
     if (hud_on != 0u && tan_h > 0.0) {
-        const float3 p = in_frame(screen != 0u ? room : d, yaw, pitch);
+        const float3 p = in_frame(screen != 0u ? room : d, yaw, pitch, roll);
         const float2 t = p.xy / float2(tan_h, tan_v);
         const bool inside = p.z > 0.0 && abs(t.x) < 1.0 && abs(t.y) < 1.0;
         if (screen != 0u) {
@@ -240,7 +245,7 @@ void main(uint3 id : SV_DispatchThreadID)
             if (inside && length(t) < HUD_MIDDLE) {
                 color = over(color, hud.SampleLevel(linearClamp, screen_uv(t), 0));
             }
-            const float3 q = in_frame(room, hud_view.x, hud_view.y);
+            const float3 q = in_frame(room, hud_view.x, hud_view.y, 0.0);
             float2 s = q.xy;
             s.x -= eye == 0u ? hud_shift : -hud_shift;
             s /= hud_view.zw;

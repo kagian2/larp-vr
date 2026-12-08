@@ -244,7 +244,11 @@ static HEAD: Mutex<Option<Head>> = Mutex::new(None);
 static RECENTRED: AtomicBool = AtomicBool::new(false);
 /// The head's yaw and pitch last given to the title, and the yaws given before (newest first).
 static GIVEN: Mutex<Option<(f32, f32)>> = Mutex::new(None);
-static GIVEN_YAWS: Mutex<VecDeque<(f32, f32)>> = Mutex::new(VecDeque::new());
+/// Per hand-out (newest first): the head's yaw plus all the stick's turns so far, its pitch, and the stick's
+/// turns so far. The title's heading follows the first exactly, whatever the stick does.
+static GIVEN_YAWS: Mutex<VecDeque<(f32, f32, f32)>> = Mutex::new(VecDeque::new());
+/// The stick's turns given to the title so far (radians, as the head's yaw counts them).
+static STICK: Mutex<f32> = Mutex::new(0.0);
 /// When the title last asked for the head (us; 0: never). Not asked for a while: a menu, the map, a
 /// cutscene or a loading screen, which the headset shows on a flat screen.
 static LAST_TAKE_US: AtomicU64 = AtomicU64::new(0);
@@ -259,7 +263,8 @@ static SCREEN_YAW: Mutex<Option<f32>> = Mutex::new(None);
 /// lately (menus), so the head's motion meanwhile is not given. `hold_pitch` (first person): the camera's
 /// pitch is also pulled toward the head's own, once the title's pitch is known to follow it, so that it
 /// does not drift from where the head looks.
-pub fn take_head_delta(fresh: bool, hold_pitch: bool) -> Option<(f32, f32)> {
+/// `stick`: the title's own heading change in this hand-out (the stick's), before the head's is added.
+pub fn take_head_delta(fresh: bool, hold_pitch: bool, stick: f32) -> Option<(f32, f32)> {
     let head = (*held(&HEAD))?;
     LAST_TAKE_US.store(now_us(), Ordering::Relaxed);
     let mut given = held(&GIVEN);
@@ -270,8 +275,15 @@ pub fn take_head_delta(fresh: bool, hold_pitch: bool) -> Option<(f32, f32)> {
     };
     *given = Some((head.yaw, head.pitch));
     drop(given);
+    let turned = {
+        let mut sum = held(&STICK);
+        if stick.is_finite() && stick.abs() < 1.0 {
+            *sum = wrap(*sum + stick);
+        }
+        *sum
+    };
     let mut given = held(&GIVEN_YAWS);
-    given.push_front((head.yaw, head.pitch));
+    given.push_front((wrap(head.yaw + turned), head.pitch, turned));
     given.truncate(8);
     drop(given);
     if !*PITCH {
@@ -308,6 +320,11 @@ struct Calibration {
     sense: f32,
     lag: usize,
     offset: f32,
+    /// The offset of the room's yaw over the panorama's before the stick's turns, held steady (a running
+    /// mean of the pairing's offset: the head's timing jitter averaged out); and the stick's turns of the
+    /// last camera's hand-out.
+    steady: f32,
+    stick: f32,
     /// At the lag taken: how much the head's pitch less the camera's moves, and the same with the sum
     /// (the title's pitch the other way), as running means; the last difference, not yet used.
     pitch_moves: [f32; 2],
@@ -328,6 +345,8 @@ impl Calibration {
         sense: 1.0,
         lag: 1,
         offset: 0.0,
+        steady: 0.0,
+        stick: 0.0,
         pitch_moves: [0.0; 2],
         pitch_last: [0.0; 2],
         pitch_error: None,
@@ -337,6 +356,7 @@ impl Calibration {
     /// The room turned by `jump` (the runtime recentred): every yaw of the room's is moved with it.
     fn recentred(&mut self, jump: f32) {
         self.offset = wrap(self.offset - jump);
+        self.steady = wrap(self.steady - jump);
         for row in &mut self.last {
             for o in row {
                 *o = wrap(*o - jump);
@@ -352,7 +372,7 @@ impl Calibration {
     }
 
     /// A camera read: its heading and pitch paired with the yaws and pitches given (newest first).
-    fn camera(&mut self, heading: f32, pitch: f32, given: &[(f32, f32)], now: u64) {
+    fn camera(&mut self, heading: f32, pitch: f32, given: &[(f32, f32, f32)], now: u64) {
         (self.heading, self.pitch, self.at_us) = (heading, pitch, now);
         if given.len() < 4 {
             return;
@@ -377,9 +397,13 @@ impl Calibration {
                 }
             }
         }
-        self.sense = if best.0 == 0 { 1.0 } else { -1.0 };
+        let sense = if best.0 == 0 { 1.0 } else { -1.0 };
+        let changed = sense != self.sense || best.1 != self.lag || self.seen <= 1;
+        self.sense = sense;
         self.lag = best.1;
         self.offset = self.last[best.0][best.1];
+        self.steady = if changed { self.offset } else { wrap(self.steady + wrap(self.offset - self.steady) * 0.05) };
+        self.stick = given[self.lag].2;
         // Pitch at the same lag: the title's own sense is the one whose difference holds still.
         let head = given[self.lag].1;
         for (i, d) in [head - pitch, head + pitch].into_iter().enumerate() {
@@ -405,30 +429,97 @@ impl Calibration {
 static CALIBRATION: Mutex<Calibration> = Mutex::new(Calibration::NEW);
 
 /// The title's camera of the frame whose upscaler dispatch is being recorded (a title thread).
-pub(crate) fn frame_camera(matrix: &[[f32; 4]; 4]) {
-    let Some((heading, pitch)) = camera_angles(matrix) else { return };
-    let given: Vec<(f32, f32)> = held(&GIVEN_YAWS).iter().copied().collect();
-    held(&CALIBRATION).camera(heading, pitch, &given, now_us());
+/// A frame's camera, read at its dispatch: where it looked (the title's heading, pitch and roll), the
+/// stick's turns of the hand-out it was made from, and its height in the world with how its right and up
+/// axes rise (for the head's bob).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameCamera {
+    heading: f32,
+    pitch: f32,
+    roll: f32,
+    stick: f32,
+    height: f32,
+    right_rise: f32,
+    up_rise: f32,
+}
+
+/// At a frame's dispatch (the title's thread): its camera, paired with the head's hand-outs.
+pub(crate) fn frame_camera(matrix: &[[f32; 4]; 4]) -> Option<FrameCamera> {
+    let (heading, pitch) = camera_angles(matrix)?;
+    let given: Vec<(f32, f32, f32)> = held(&GIVEN_YAWS).iter().copied().collect();
+    let mut calibration = held(&CALIBRATION);
+    calibration.camera(heading, pitch, &given, now_us());
+    let (right, up) = (matrix[0], matrix[1]);
+    let roll = right[2].atan2(up[2]);
+    Some(FrameCamera {
+        heading,
+        pitch,
+        roll: if roll.is_finite() { roll } else { 0.0 },
+        stick: calibration.stick,
+        height: matrix[3][2],
+        right_rise: right[2],
+        up_rise: up[2],
+    })
 }
 
 /// Where the frame now presented looked, in the panorama's directions, and the room's yaw over the
-/// panorama's.
-fn frame_view(aspect: f32) -> (View, f32) {
-    let title = f32::from_bits(TITLE_FOV.load(Ordering::Relaxed)).to_degrees();
+/// panorama's: from its own camera (`camera`), else the last one read, else the head.
+fn frame_view(aspect: f32, camera: Option<FrameCamera>, fov: Option<f32>) -> (View, f32) {
+    let title = fov.unwrap_or_else(|| f32::from_bits(TITLE_FOV.load(Ordering::Relaxed))).to_degrees();
     let fov = FOV_OVERRIDE
         .or(Some(title).filter(|f| f.is_finite() && (10.0..=150.0).contains(f)))
         .unwrap_or(DEFAULT_FOV_DEGREES);
     let tan_v = (fov.to_radians() * 0.5).tan();
     let tan_h = tan_v * aspect;
     let calibration = held(&CALIBRATION);
+    let (sense, steady) = (calibration.sense, calibration.steady);
+    if let Some(c) = camera {
+        let view = View { yaw: sense * c.heading, pitch: c.pitch, tan_h, tan_v, roll: c.roll };
+        return (view, wrap(steady - c.stick));
+    }
     if now_us().saturating_sub(calibration.at_us) < CAMERA_US {
-        let view = View { yaw: calibration.sense * calibration.heading, pitch: calibration.pitch, tan_h, tan_v };
-        return (view, calibration.offset);
+        let view = View { yaw: sense * calibration.heading, pitch: calibration.pitch, tan_h, tan_v, roll: 0.0 };
+        return (view, wrap(steady - calibration.stick));
     }
     drop(calibration);
     // No camera: where the head was turned for the frame (the panorama is the room's own).
     let (yaw, pitch) = (*held(&GIVEN)).or_else(|| held(&HEAD).map(|h| (h.yaw, h.pitch))).unwrap_or_default();
-    (View { yaw, pitch: if *PITCH { pitch } else { 0.0 }, tan_h, tan_v }, 0.0)
+    (View { yaw, pitch: if *PITCH { pitch } else { 0.0 }, tan_h, tan_v, roll: 0.0 }, 0.0)
+}
+
+/// The head's bob of the frames' cameras (meters up, the part a steady walk does not explain): an
+/// alpha-beta tracker of the camera's height, its smooth height and rate; what is left is the bob.
+struct Bob {
+    height: f32,
+    rate: f32,
+    at_us: u64,
+}
+
+static BOB: Mutex<Option<Bob>> = Mutex::new(None);
+
+/// The bob of a camera at `height` now (meters, at most 12 cm either way).
+fn bob_of(bob: &mut Option<Bob>, height: f32, now: u64) -> f32 {
+    let Some(b) = bob.as_mut() else {
+        *bob = Some(Bob { height, rate: 0.0, at_us: now });
+        return 0.0;
+    };
+    let dt = (now.saturating_sub(b.at_us) as f32 * 1e-6).clamp(1e-3, 0.25);
+    b.at_us = now;
+    let predicted = b.height + b.rate * dt;
+    let residual = height - predicted;
+    // A jump, a fall or a cut: start again there.
+    if residual.abs() > 1.0 || !residual.is_finite() {
+        *bob = Some(Bob { height, rate: 0.0, at_us: now });
+        return 0.0;
+    }
+    b.height = predicted + 0.08 * residual;
+    b.rate += 0.004 * residual / dt;
+    (height - b.height).clamp(-0.12, 0.12)
+}
+
+/// Whether the head's lean moves the view (its depth is copied for it).
+pub(crate) fn lean_wanted() -> bool {
+    *WANTED && LEAN_ON.load(Ordering::Relaxed)
 }
 
 /// Whether the headset shows the game on a flat screen now: the title has not asked for the head lately.
@@ -446,7 +537,7 @@ fn screen_view(aspect: f32, overlay: bool) -> Option<View> {
     }
     let yaw = *screen.get_or_insert_with(|| held(&HEAD).map_or(0.0, |h| h.yaw));
     let tan_h = 0.78f32;
-    Some(View { yaw, pitch: 0.0, tan_h, tan_v: tan_h / aspect.max(0.1) })
+    Some(View { yaw, pitch: 0.0, tan_h, tan_v: tan_h / aspect.max(0.1), roll: 0.0 })
 }
 
 // ----------------------------------------------------- field of view --
@@ -621,6 +712,8 @@ pub(crate) struct Mirror {
     hud: bool,
     /// [`record`] wrote the frame.
     recorded: bool,
+    /// The frame's dispatch: its camera and depth.
+    inputs: Option<crate::vrstereo::FrameInputs>,
 }
 
 /// Starts VR at the first present and, while the headset shows, picks the scene's frame this present
@@ -659,9 +752,10 @@ pub(crate) fn mirror_begin(
         }
     }
     let aspect = width as f32 / height.max(1) as f32;
-    let (view, offset) = frame_view(aspect);
+    let inputs = crate::vrstereo::take_submitted();
+    let (view, offset) = frame_view(aspect, inputs.and_then(|i| i.camera), inputs.map(|i| i.fov));
     let (view, screen) = screen_view(aspect, overlay).map_or((view, false), |v| (v, true));
-    Some(Mirror { scene, frame, view, offset, screen, hud: false, recorded: false })
+    Some(Mirror { scene, frame, view, offset, screen, hud: false, recorded: false, inputs })
 }
 
 /// Records the present's passes on `list` from `back` (in `COPY_SOURCE`, left so).
@@ -674,12 +768,29 @@ pub(crate) unsafe fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandL
         [0.0; 4]
     } else {
         let focal = height * 0.5 / mirror.view.tan_v.max(1e-3);
-        let lean = if LEAN_ON.load(Ordering::Relaxed) { LEAN.each_ref().map(|l| f32::from_bits(l.load(Ordering::Relaxed))) } else { [0.0; 2] };
+        let mut lean =
+            if LEAN_ON.load(Ordering::Relaxed) { LEAN.each_ref().map(|l| f32::from_bits(l.load(Ordering::Relaxed))) } else { [0.0; 2] };
+        // The camera's own bob (walking in first person) taken back out: the eyes stay level.
+        if let Some(c) = mirror.inputs.and_then(|i| i.camera) {
+            let bob = bob_of(&mut held(&BOB), c.height, now_us());
+            lean[0] -= bob * c.right_rise;
+            lean[1] -= bob * c.up_rise;
+        }
         eye_vectors(focal, stereo_wanted().then(|| f32::from_bits(IPD.load(Ordering::Relaxed))), depth_scale(), lean)
     };
     // SAFETY: the caller's open list; the frame not read until the list has run (`mirror_begin`'s wait).
     let done = unsafe {
-        crate::vrstereo::record_present(device, list, back, &mirror.scene, mirror.frame, vectors, mirror.view, !mirror.screen)
+        crate::vrstereo::record_present(
+            device,
+            list,
+            back,
+            &mirror.scene,
+            mirror.frame,
+            vectors,
+            mirror.view,
+            !mirror.screen,
+            mirror.inputs,
+        )
     };
     mirror.recorded = done.is_some();
     static ONCE: AtomicBool = AtomicBool::new(false);
@@ -1018,7 +1129,7 @@ fn run(device: &ID3D12Device) -> Result<(), String> {
         }
         let tall = located.iter().take(2).map(|v| (v.fov.angle_up - v.fov.angle_down).abs().to_degrees()).fold(0.0f32, f32::max);
         if (40.0..=170.0).contains(&tall) {
-            HEADSET_FOV.store((tall + 10.0).clamp(60.0, 140.0).to_bits(), Ordering::Relaxed);
+            HEADSET_FOV.store((tall + 4.0).clamp(60.0, 140.0).to_bits(), Ordering::Relaxed);
         }
 
         let index = swapchain.acquire_image().map_err(|e| format!("acquire: {e}"))? as usize;
@@ -1207,25 +1318,57 @@ mod tests {
         let mut c = Calibration::NEW;
         // The head sweeps; the camera follows it one hand-out late, turned the other way, 1 rad apart.
         // Pitch follows the head the same way, 0.1 rad low.
-        let mut given: VecDeque<(f32, f32)> = VecDeque::new();
+        // The stick turns the player steadily meanwhile: the title's heading follows head and stick.
+        let mut given: VecDeque<(f32, f32, f32)> = VecDeque::new();
         for i in 0..200 {
             let t = i as f32 * 0.05;
-            given.push_front((t.sin(), 0.5 * (t * 0.7).sin()));
+            let stick = wrap(i as f32 * 0.01);
+            given.push_front((wrap(t.sin() + stick), 0.5 * (t * 0.7).sin(), stick));
             given.truncate(8);
             if given.len() < 2 {
                 continue;
             }
             let heading = -(given[1].0 - 1.0);
             let pitch = given[1].1 - 0.1;
-            let list: Vec<(f32, f32)> = given.iter().copied().collect();
+            let list: Vec<(f32, f32, f32)> = given.iter().copied().collect();
             c.camera(heading, pitch, &list, i);
         }
         assert_eq!(c.sense, -1.0);
         assert_eq!(c.lag, 1);
         assert!(close(c.offset, 1.0), "offset {}", c.offset);
+        assert!(close(c.steady, 1.0), "steady {}", c.steady);
+        assert!(close(c.stick, given[1].2), "stick {}", c.stick);
         let error = c.take_pitch_error().expect("pitch follows");
         assert!(close(error, 0.1), "pitch error {error}");
         assert!(c.take_pitch_error().is_none(), "taken once");
+    }
+
+    #[test]
+    fn bob_is_taken_out_but_a_steady_climb_is_not() {
+        let mut bob = None;
+        let mut most_late = 0.0f32;
+        for i in 0..600u64 {
+            let t = i as f32 / 60.0;
+            // Climbing 0.5 m/s, bobbing 4 cm at 2 Hz.
+            let height = 0.5 * t + 0.04 * (t * std::f32::consts::TAU * 2.0).sin();
+            let b = bob_of(&mut bob, height, i * 16_667);
+            if i > 300 {
+                most_late = most_late.max((b - 0.04 * (t * std::f32::consts::TAU * 2.0).sin()).abs());
+            }
+        }
+        assert!(most_late < 0.02, "the bob left after settling: {most_late}");
+        // A cut far away starts again with no bob.
+        assert_eq!(bob_of(&mut bob, 500.0, 601 * 16_667), 0.0);
+    }
+
+    #[test]
+    fn a_rolled_camera_reads_its_roll() {
+        // Right axis risen by 0.2 rad: right = (cos, 0, sin) in a Z-up world, up = (-sin, 0, cos), looking +Y.
+        let (s, c) = 0.2f32.sin_cos();
+        let m = [[c, 0.0, s, 0.0], [-s, 0.0, c, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 1.7, 1.0]];
+        let camera = frame_camera(&m).expect("a camera");
+        assert!(close(camera.roll, 0.2), "roll {}", camera.roll);
+        assert!(close(camera.height, 1.7));
     }
 
     #[test]
