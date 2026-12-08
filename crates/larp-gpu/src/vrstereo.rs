@@ -151,8 +151,10 @@ pub(crate) fn submitted(lists: &[crate::object::This]) {
 }
 
 /// The inputs of the frame this present shows, if its dispatch was seen.
+/// Kept, not taken: a frame presented again (no new one submitted between) keeps its camera and depth,
+/// else it shows flat and the picture flickers between 3D and flat.
 pub(crate) fn take_submitted() -> Option<FrameInputs> {
-    held(&SUBMITTED).take()
+    *held(&SUBMITTED)
 }
 
 // SAFETY: D3D12 objects are free-threaded.

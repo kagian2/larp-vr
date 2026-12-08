@@ -429,18 +429,14 @@ impl Calibration {
 static CALIBRATION: Mutex<Calibration> = Mutex::new(Calibration::NEW);
 
 /// The title's camera of the frame whose upscaler dispatch is being recorded (a title thread).
-/// A frame's camera, read at its dispatch: where it looked (the title's heading, pitch and roll), the
-/// stick's turns of the hand-out it was made from, and its height in the world with how its right and up
-/// axes rise (for the head's bob).
+/// A frame's camera, read at its dispatch: where it looked (the title's heading and pitch) and the stick's
+/// turns of the hand-out it was made from. (Its roll and bob are left in the picture, as on the flat
+/// screen: taking them out moved the whole view with every sway of the camera.)
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FrameCamera {
     heading: f32,
     pitch: f32,
-    roll: f32,
     stick: f32,
-    height: f32,
-    right_rise: f32,
-    up_rise: f32,
 }
 
 /// At a frame's dispatch (the title's thread): its camera, paired with the head's hand-outs.
@@ -449,17 +445,7 @@ pub(crate) fn frame_camera(matrix: &[[f32; 4]; 4]) -> Option<FrameCamera> {
     let given: Vec<(f32, f32, f32)> = held(&GIVEN_YAWS).iter().copied().collect();
     let mut calibration = held(&CALIBRATION);
     calibration.camera(heading, pitch, &given, now_us());
-    let (right, up) = (matrix[0], matrix[1]);
-    let roll = right[2].atan2(up[2]);
-    Some(FrameCamera {
-        heading,
-        pitch,
-        roll: if roll.is_finite() { roll } else { 0.0 },
-        stick: calibration.stick,
-        height: matrix[3][2],
-        right_rise: right[2],
-        up_rise: up[2],
-    })
+    Some(FrameCamera { heading, pitch, stick: calibration.stick })
 }
 
 /// Where the frame now presented looked, in the panorama's directions, and the room's yaw over the
@@ -474,7 +460,7 @@ fn frame_view(aspect: f32, camera: Option<FrameCamera>, fov: Option<f32>) -> (Vi
     let calibration = held(&CALIBRATION);
     let (sense, steady) = (calibration.sense, calibration.steady);
     if let Some(c) = camera {
-        let view = View { yaw: sense * c.heading, pitch: c.pitch, tan_h, tan_v, roll: c.roll };
+        let view = View { yaw: sense * c.heading, pitch: c.pitch, tan_h, tan_v, roll: 0.0 };
         return (view, wrap(steady - c.stick));
     }
     if now_us().saturating_sub(calibration.at_us) < CAMERA_US {
@@ -485,36 +471,6 @@ fn frame_view(aspect: f32, camera: Option<FrameCamera>, fov: Option<f32>) -> (Vi
     // No camera: where the head was turned for the frame (the panorama is the room's own).
     let (yaw, pitch) = (*held(&GIVEN)).or_else(|| held(&HEAD).map(|h| (h.yaw, h.pitch))).unwrap_or_default();
     (View { yaw, pitch: if *PITCH { pitch } else { 0.0 }, tan_h, tan_v, roll: 0.0 }, 0.0)
-}
-
-/// The head's bob of the frames' cameras (meters up, the part a steady walk does not explain): an
-/// alpha-beta tracker of the camera's height, its smooth height and rate; what is left is the bob.
-struct Bob {
-    height: f32,
-    rate: f32,
-    at_us: u64,
-}
-
-static BOB: Mutex<Option<Bob>> = Mutex::new(None);
-
-/// The bob of a camera at `height` now (meters, at most 6 cm either way: more shows as edges sliding).
-fn bob_of(bob: &mut Option<Bob>, height: f32, now: u64) -> f32 {
-    let Some(b) = bob.as_mut() else {
-        *bob = Some(Bob { height, rate: 0.0, at_us: now });
-        return 0.0;
-    };
-    let dt = (now.saturating_sub(b.at_us) as f32 * 1e-6).clamp(1e-3, 0.25);
-    b.at_us = now;
-    let predicted = b.height + b.rate * dt;
-    let residual = height - predicted;
-    // A jump, a fall or a cut: start again there.
-    if residual.abs() > 1.0 || !residual.is_finite() {
-        *bob = Some(Bob { height, rate: 0.0, at_us: now });
-        return 0.0;
-    }
-    b.height = predicted + 0.08 * residual;
-    b.rate += 0.004 * residual / dt;
-    (height - b.height).clamp(-0.06, 0.06)
 }
 
 /// Whether the head's lean moves the view (its depth is copied for it).
@@ -768,14 +724,8 @@ pub(crate) unsafe fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandL
         [0.0; 4]
     } else {
         let focal = height * 0.5 / mirror.view.tan_v.max(1e-3);
-        let mut lean =
+        let lean =
             if LEAN_ON.load(Ordering::Relaxed) { LEAN.each_ref().map(|l| f32::from_bits(l.load(Ordering::Relaxed))) } else { [0.0; 2] };
-        // The camera's own bob (walking in first person) taken back out: the eyes stay level.
-        if let Some(c) = mirror.inputs.and_then(|i| i.camera) {
-            let bob = bob_of(&mut held(&BOB), c.height, now_us());
-            lean[0] -= bob * c.right_rise;
-            lean[1] -= bob * c.up_rise;
-        }
         eye_vectors(focal, stereo_wanted().then(|| f32::from_bits(IPD.load(Ordering::Relaxed))), depth_scale(), lean)
     };
     // SAFETY: the caller's open list; the frame not read until the list has run (`mirror_begin`'s wait).
@@ -1341,34 +1291,6 @@ mod tests {
         let error = c.take_pitch_error().expect("pitch follows");
         assert!(close(error, 0.1), "pitch error {error}");
         assert!(c.take_pitch_error().is_none(), "taken once");
-    }
-
-    #[test]
-    fn bob_is_taken_out_but_a_steady_climb_is_not() {
-        let mut bob = None;
-        let mut most_late = 0.0f32;
-        for i in 0..600u64 {
-            let t = i as f32 / 60.0;
-            // Climbing 0.5 m/s, bobbing 4 cm at 2 Hz.
-            let height = 0.5 * t + 0.04 * (t * std::f32::consts::TAU * 2.0).sin();
-            let b = bob_of(&mut bob, height, i * 16_667);
-            if i > 300 {
-                most_late = most_late.max((b - 0.04 * (t * std::f32::consts::TAU * 2.0).sin()).abs());
-            }
-        }
-        assert!(most_late < 0.02, "the bob left after settling: {most_late}");
-        // A cut far away starts again with no bob.
-        assert_eq!(bob_of(&mut bob, 500.0, 601 * 16_667), 0.0);
-    }
-
-    #[test]
-    fn a_rolled_camera_reads_its_roll() {
-        // Right axis risen by 0.2 rad: right = (cos, 0, sin) in a Z-up world, up = (-sin, 0, cos), looking +Y.
-        let (s, c) = 0.2f32.sin_cos();
-        let m = [[c, 0.0, s, 0.0], [-s, 0.0, c, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 1.7, 1.0]];
-        let camera = frame_camera(&m).expect("a camera");
-        assert!(close(camera.roll, 0.2), "roll {}", camera.roll);
-        assert!(close(camera.height, 1.7));
     }
 
     #[test]

@@ -87,11 +87,18 @@ float meters(float rz)
 }
 
 // How far the point seen at s moves along the eye's vector of length m, in pixels.
+// The depth is the nearest of the 2x2 texels around s: the title's depth is jittered a part of a pixel
+// each frame (its anti-aliasing) and the picture is not, so a single texel flips between an edge's two
+// sides from frame to frame and the edge shimmers; the nearest of four holds the edge still.
 float disparity(float2 s, float m)
 {
+    uint tw, th;
+    depth.GetDimensions(tw, th);
     const float2 uv = (clamp(s, 0.0, float2(osz) - 1.0) + 0.5) / float2(osz);
-    const int2 p = min(int2(uv * rsz), int2(rsz) - 1);
-    const float z = meters(rz_of(depth.Load(int3(p, 0))));
+    const float2 p = clamp(uv * float2(rsz), 1.0, float2(rsz) - 1.0);
+    const float4 g = depth.GatherRed(linearClamp, p / float2(tw, th));
+    const float rz = max(max(rz_of(g.x), rz_of(g.y)), max(rz_of(g.z), rz_of(g.w)));
+    const float z = meters(rz);
     return min(m / max(z, 1e-3), maxpx);
 }
 
@@ -121,7 +128,19 @@ void main(uint3 id : SV_DispatchThreadID)
                 found = s;
             }
         }
-        if (nearest < 0.0) {
+        if (nearest >= 0.0) {
+            // The search lands within a step; settle on the exact point (a slope such as the ground
+            // otherwise moves in steps, row by row: waves). Not across an edge: no farther than a step.
+            float2 s = found;
+            [unroll] for (int i = 0; i < 3; i++) {
+                const float2 t = x - dir * disparity(s, m);
+                if (length(t - found) > step + 1.0) {
+                    break;
+                }
+                s = t;
+            }
+            found = s;
+        } else {
             float2 s = x;
             [unroll] for (int i = 0; i < 4; i++) {
                 s = x - dir * disparity(s, m);
