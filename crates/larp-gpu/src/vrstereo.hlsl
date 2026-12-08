@@ -119,6 +119,10 @@ void main(uint3 id : SV_DispatchThreadID)
         float nearest = -1.0;
         const float step = maxpx / STEPS;
         const float near_enough = step * 0.5 + 0.5;
+        // The first point on the line that lands short of x: the surface behind a gap (what a near
+        // edge uncovered), whose edge is stretched over the gap.
+        bool behind_seen = false;
+        float2 behind = x;
         // s on the line back from x: s + dir * d lands on x when d is k steps.
         [loop] for (int k = 0; k <= STEPS; k++) {
             const float2 s = x - dir * (step * k);
@@ -126,6 +130,11 @@ void main(uint3 id : SV_DispatchThreadID)
             if (abs(d - step * k) <= near_enough && d > nearest) {
                 nearest = d;
                 found = s;
+            }
+            if (!behind_seen && d < step * k - near_enough) {
+                behind_seen = true;
+                // A pixel further in, away from the near edge's own (blended) pixels.
+                behind = s - dir * 1.5;
             }
         }
         if (nearest >= 0.0) {
@@ -140,6 +149,9 @@ void main(uint3 id : SV_DispatchThreadID)
                 s = t;
             }
             found = s;
+        } else if (behind_seen) {
+            // A gap: the surface behind it, stretched (never a copy of the near edge: a halo).
+            found = behind;
         } else {
             float2 s = x;
             [unroll] for (int i = 0; i < 4; i++) {
@@ -226,6 +238,20 @@ float3 rotate(float4 q, float3 v)
     return v + q.w * t + cross(q.xyz, t);
 }
 
+// The room's direction of the output pixel at px (in the eye's pixels).
+float3 room_of(float2 px)
+{
+    const float2 f = px / float2(osz);
+    return rotate(eye_q, normalize(float3(lerp(tans.x, tans.y, f.x), lerp(tans.z, tans.w, f.y), -1.0)));
+}
+// Where the output pixel at px is on the last frame's image plane, over its half field of view.
+float2 frame_t(float2 px)
+{
+    const float3 room = room_of(px);
+    const float3 p = in_frame(screen != 0u ? room : ry(room, -offset), yaw, pitch, roll);
+    return p.xy / float2(tan_h, tan_v);
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -247,8 +273,24 @@ void main(uint3 id : SV_DispatchThreadID)
             uint fw, fh;
             frames.GetDimensions(fw, fh);
             const float half_w = fw * 0.5;
-            const float u = (eye * half_w + clamp(0.5 + 0.5 * t.x, 0.5 / half_w, 1.0 - 0.5 / half_w) * half_w) / fw;
-            const float3 now = frames.SampleLevel(linearClamp, float2(u, 0.5 - 0.5 * t.y), 0).rgb;
+            // The output pixel's footprint on the frame (its neighbours' places): where many of the
+            // frame's pixels fall in one (the frame finer than the headset, as at its wide edges or at a
+            // high resolution), several samples over it, so the picture does not shimmer.
+            const float2 px = float2(id.xy) + 0.5;
+            const float2 to_texels = float2(half_w, fh) * 0.5;
+            const float2 dx = (frame_t(px + float2(1.0, 0.0)) - t) * to_texels;
+            const float2 dy = (frame_t(px + float2(0.0, 1.0)) - t) * to_texels;
+            const uint n = (uint)clamp(ceil(max(length(dx), length(dy))), 1.0, 4.0);
+            float3 now = 0.0;
+            [loop] for (uint j = 0; j < n; j++) {
+                [loop] for (uint i = 0; i < n; i++) {
+                    const float2 o = ((float2(i, j) + 0.5) / n - 0.5);
+                    const float2 tt = t + (o.x * dx + o.y * dy) / to_texels;
+                    const float u = (eye * half_w + clamp(0.5 + 0.5 * tt.x, 0.5 / half_w, 1.0 - 0.5 / half_w) * half_w) / fw;
+                    now += frames.SampleLevel(linearClamp, float2(u, 0.5 - 0.5 * tt.y), 0).rgb;
+                }
+            }
+            now /= n * n;
             color = lerp(color, now, saturate(edge / (screen != 0u ? 0.004 : 0.03)));
         }
     }

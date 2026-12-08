@@ -43,7 +43,7 @@ const F_NO_DEPTH: u32 = 2;
 const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// The panorama's size: about 11 pixels a degree.
-pub(crate) const PANO: [u32; 2] = [4096, 2048];
+pub(crate) const PANO: [u32; 2] = [8192, 4096];
 
 fn held<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())

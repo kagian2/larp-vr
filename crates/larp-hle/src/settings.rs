@@ -540,7 +540,30 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
-/// The options VR sets where the settings file leaves them out: key and choice.
+/// With a headset: the options at default (left out of the file or `default` in it) set to
+/// [`VR_DEFAULTS`], and temporal anti-aliasing kept on (off, every edge shimmers in the headset: nothing
+/// smooths it, and the upscaler loses the camera's jitter it builds detail from). Whether a `taa = 0`
+/// was set aside.
+fn vr_picture(opts: &mut [Opt]) -> bool {
+    for (key, text) in VR_DEFAULTS {
+        if let Some(o) = opts.iter_mut().find(|o| o.def.key == key)
+            && o.wanted.is_none()
+            && let Some(i) = o.def.choices.iter().position(|c| c.text == text)
+        {
+            o.wanted = Some(i);
+        }
+    }
+    if let Some(o) = opts.iter_mut().find(|o| o.def.key == "taa")
+        && let Some(i) = o.wanted
+        && o.def.choices[i].value == 0.0
+    {
+        o.wanted = None;
+        return true;
+    }
+    false
+}
+
+/// The options VR sets where the settings file leaves them at default: key and choice.
 const VR_DEFAULTS: [(&str, &str); 3] = [("motion_blur", "off"), ("vrs_enabled", "off"), ("upscaler_mode", "native")];
 
 pub fn load(path: PathBuf) {
@@ -612,22 +635,12 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
-    // With a headset, what keeps the picture clean there, for the options the file leaves out (the menu
-    // changes them as ever): the title's motion blur smears every turn of the head, variable-rate
-    // shading shows as blocks once the view is widened, and native-size DLSS (DLAA) keeps detail the
-    // headset's lenses magnify.
-    if larp_gpu::vr::wanted() {
-        let in_file: Vec<&str> = file.entries().map(|e| e.key).collect();
-        for (key, text) in VR_DEFAULTS {
-            if in_file.contains(&key) {
-                continue;
-            }
-            if let Some(o) = opts.iter_mut().find(|o| o.def.key == key)
-                && let Some(i) = o.def.choices.iter().position(|c| c.text == text)
-            {
-                o.wanted = Some(i);
-            }
-        }
+    // With a headset, what keeps the picture clean there, for the options the file leaves at default
+    // (the menu changes them as ever): the title's motion blur smears every turn of the head,
+    // variable-rate shading shows as blocks once the view is widened, and native-size DLSS (DLAA) keeps
+    // detail the headset's lenses magnify.
+    if larp_gpu::vr::wanted() && vr_picture(&mut opts) {
+        println!("settings       vr: taa = 0 not used in the headset (no anti-aliasing shimmers there): the title's own");
     }
     for o in &mut opts {
         o.running = o.wanted;
@@ -1088,6 +1101,43 @@ fn thread() -> String {
 #[cfg(test)]
 mod vr_defaults_tests {
     use super::*;
+
+    fn opts() -> Vec<Opt> {
+        SETTINGS
+            .iter()
+            .map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+            .collect()
+    }
+
+    fn pick<'a>(opts: &'a [Opt], key: &str) -> Option<&'static str> {
+        let o = opts.iter().find(|o| o.def.key == key)?;
+        o.wanted.map(|i| o.def.choices[i].text)
+    }
+
+    #[test]
+    fn vr_defaults_fill_options_at_default_but_keep_chosen_ones() {
+        let mut opts = opts();
+        // As the file the layer writes: every key there at `default`, so none picked; one chosen.
+        let mode = opts.iter_mut().find(|o| o.def.key == "upscaler_mode").expect("upscaler_mode");
+        mode.wanted = mode.def.choices.iter().position(|c| c.text == "quality");
+        assert!(!vr_picture(&mut opts));
+        assert_eq!(pick(&opts, "motion_blur"), Some("off"));
+        assert_eq!(pick(&opts, "vrs_enabled"), Some("off"));
+        assert_eq!(pick(&opts, "upscaler_mode"), Some("quality"), "a choice in the file stays");
+    }
+
+    #[test]
+    fn vr_keeps_temporal_anti_aliasing_on() {
+        let mut opts = opts();
+        let taa = opts.iter_mut().find(|o| o.def.key == "taa").expect("taa");
+        taa.wanted = taa.def.choices.iter().position(|c| c.text == "0");
+        assert!(vr_picture(&mut opts));
+        assert_eq!(pick(&opts, "taa"), None, "the title's own");
+        let taa = opts.iter_mut().find(|o| o.def.key == "taa").expect("taa");
+        taa.wanted = taa.def.choices.iter().position(|c| c.text == "2");
+        assert!(!vr_picture(&mut opts));
+        assert_eq!(pick(&opts, "taa"), Some("2"));
+    }
 
     #[test]
     fn every_vr_default_is_an_option_and_one_of_its_choices() {

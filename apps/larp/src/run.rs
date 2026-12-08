@@ -193,7 +193,9 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
+        // Wider than 16:9, or 16:9 above 4K (the title's own list stops at 3840x2160): its native output
+        // profile, the interface at its 4K size scaled to the output.
+        if matches!(res, (3440, 1440) | (5120, 1440)) || res.0 > 3840 || res.1 > 2160 {
             let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
