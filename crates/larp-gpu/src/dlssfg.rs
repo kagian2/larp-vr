@@ -897,7 +897,7 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    crate::vr::title_fov(d.fov);
+    crate::vr::title_fov(d.fov, d.render[1]);
     crate::vrstereo::dispatched(list, title_list, d);
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
     if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {

@@ -294,6 +294,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // The full view: auto, on, off, or degrees tall.
+        Target::Vr(larp_game::settings::VrOption::Wide) => match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(2.0),
+            "off" | "false" | "no" | "0" => Some(0.0),
+            "on" | "true" | "yes" | "1" => Some(1.0),
+            t => t.parse::<f64>().ok().filter(|v| (30.0..=150.0).contains(v)),
+        },
         // A number in the option's range, or off / on.
         Target::Vr(_) => match text.trim().to_ascii_lowercase().as_str() {
             "off" | "false" | "no" | "flat" => Some(0.0),
@@ -357,7 +364,7 @@ fn ours(target: Target, value: Option<f64>) {
                 VrOption::Depth => larp_gpu::vr::ask_depth(v),
                 VrOption::Lean => larp_gpu::vr::ask_lean(v.map(|v| v >= 0.5)),
                 VrOption::MenuScreen => larp_gpu::vr::ask_menu_screen(v.map(|v| v >= 0.5)),
-                VrOption::Wide => larp_gpu::vr::ask_wide(v.map(|v| v >= 0.5)),
+                VrOption::Wide => larp_gpu::vr::ask_wide(v.map(f64::from)),
                 VrOption::HudPanel => larp_gpu::vr::ask_hud_panel(v.map(|v| v >= 0.5)),
             }
         }

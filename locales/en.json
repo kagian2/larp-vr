@@ -439,7 +439,7 @@
         "setting.vr_comfort.label": "VR: turning comfort",
         "setting.vr_depth.about": "With a headset: the strength of the 3D made from the game's depth. 1 is life size; more makes the world look smaller and deeper.",
         "setting.vr_depth.label": "VR: 3D depth",
-        "setting.vr_full_view.about": "With a headset: the game draws as wide as the headset shows, so the world is live all around your view, not a window. Off: the game's own field of view.",
+        "setting.vr_full_view.about": "With a headset: how wide the game draws. auto: as wide as its picture stays sharp (about 22 of its pixels a degree: a higher resolution or DLAA draws wider, up to all the headset shows); on: all the headset shows (blurrier, shimmering, unless the resolution is very high); 70, 80, 90: that many degrees tall; off: the game's own. Past what the game draws, the world painted by earlier frames.",
         "setting.vr_full_view.label": "VR: full field of view",
         "setting.vr_hud_panel.about": "With a headset: the game's HUD floats on a panel in front of you instead of being painted on the world (the crosshair stays where you aim). Off: as on the monitor.",
         "setting.vr_hud_panel.label": "VR: HUD on a panel",

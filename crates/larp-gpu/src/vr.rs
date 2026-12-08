@@ -77,7 +77,14 @@ static COMFORT: AtomicU32 = AtomicU32::new(0x3F33_3333); // 0.7
 static DEPTH_SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0
 static LEAN_ON: AtomicBool = AtomicBool::new(true);
 static MENU_SCREEN: AtomicBool = AtomicBool::new(true);
-static WIDE: AtomicBool = AtomicBool::new(true);
+/// The full view's choice ([`ask_wide`]): 0 off, 1 all the headset shows, 2 auto, else degrees tall.
+static WIDE: AtomicU32 = AtomicU32::new(WIDE_AUTO);
+const WIDE_AUTO: u32 = 2;
+/// The frame's render height (the upscaler's input), pixels: what [`wide_target`]'s auto keeps sharp.
+static RENDER_HEIGHT: AtomicU32 = AtomicU32::new(0);
+/// The game's pixels a degree the auto full view keeps at the frame's middle: about the headset's own
+/// (fewer, and thin things shimmer as the head moves).
+const SHARP_PIXELS_A_DEGREE: f32 = 22.0;
 static HUD_APART: AtomicBool = AtomicBool::new(true);
 
 fn comfort_strength() -> f32 {
@@ -104,8 +111,35 @@ pub fn ask_lean(on: Option<bool>) {
 }
 
 /// The settings' full-field-of-view switch (`None`: on).
-pub fn ask_wide(on: Option<bool>) {
-    WIDE.store(on.unwrap_or(true), Ordering::Relaxed);
+/// The settings' full-view choice (`None`: auto): 0 off, 1 on (all the headset shows), 2 auto, or
+/// degrees tall.
+pub fn ask_wide(value: Option<f64>) {
+    let v = match value {
+        Some(v) if v == 0.0 || v == 1.0 => v as u32,
+        Some(v) if v.is_finite() && (30.0..=150.0).contains(&v) => v.round() as u32,
+        _ => WIDE_AUTO,
+    };
+    WIDE.store(v, Ordering::Relaxed);
+}
+
+/// The field of view (degrees tall) the full view draws for `choice`: none when off; `headset`'s
+/// for on; the degrees chosen (no more than the headset's); for auto, the most that keeps
+/// [`SHARP_PIXELS_A_DEGREE`] at the middle of a frame rendered `render_height` pixels tall (whole
+/// degrees, so it holds still: a field of view that moves throws away the upscaler's history).
+fn wide_target(choice: u32, headset: f32, render_height: u32) -> Option<f32> {
+    match choice {
+        0 => None,
+        1 => Some(headset),
+        WIDE_AUTO => {
+            if render_height == 0 {
+                return None;
+            }
+            let focal = SHARP_PIXELS_A_DEGREE * 180.0 / std::f32::consts::PI;
+            let tall = (2.0 * (render_height as f32 * 0.5 / focal).atan()).to_degrees().round();
+            Some(tall.min(headset))
+        }
+        degrees => Some((degrees as f32).min(headset)),
+    }
 }
 
 /// The settings' interface-panel switch (`None`: on).
@@ -297,9 +331,12 @@ pub fn take_head_delta(fresh: bool, hold_pitch: bool, stick: f32) -> Option<(f32
 static TITLE_FOV: AtomicU32 = AtomicU32::new(0);
 
 /// The vertical field of view (radians) the title gave its upscaler.
-pub(crate) fn title_fov(radians: f32) {
+pub(crate) fn title_fov(radians: f32, render_height: u32) {
     if radians.is_finite() && radians > 0.0 {
         TITLE_FOV.store(radians.to_bits(), Ordering::Relaxed);
+    }
+    if render_height > 0 {
+        RENDER_HEIGHT.store(render_height, Ordering::Relaxed);
     }
 }
 
@@ -567,6 +604,27 @@ fn widened(fov: f32, usual: f32, headset: f32) -> f32 {
     out.to_degrees().clamp(fov, 150.0)
 }
 
+/// The full view's field of view now: `wanted` once it differs by 2 degrees or more from the one held
+/// (or turns on or off), so a render size that varies a little does not move it (each move throws away
+/// the upscaler's history: a moment of shimmer).
+fn held_target(wanted: Option<f32>) -> Option<f32> {
+    static HELD: AtomicU32 = AtomicU32::new(0);
+    let held = f32::from_bits(HELD.load(Ordering::Relaxed));
+    let next = wanted.unwrap_or(0.0);
+    if next == held || (held > 0.0 && next > 0.0 && (next - held).abs() < 2.0) {
+        return (held > 0.0).then_some(held);
+    }
+    HELD.store(next.to_bits(), Ordering::Relaxed);
+    if next > 0.0 {
+        let render = RENDER_HEIGHT.load(Ordering::Relaxed);
+        tracing::info!(degrees = next, render_height = render, "vr: full view");
+        println!("vr             full view: up to {next:.0} degrees tall (the game's picture {render} pixels tall)");
+    } else {
+        println!("vr             full view: off (the game's own field of view)");
+    }
+    wanted
+}
+
 /// At the title's perspective setter, from its return address `at`: the vertical field of view (degrees)
 /// to set in place of `fov`.
 pub fn view_fov(at: usize, fov: f32, aspect: f32) -> f32 {
@@ -579,14 +637,19 @@ pub fn view_fov(at: usize, fov: f32, aspect: f32) -> f32 {
     let Some(c) = caller(at) else { return fov };
     let frame = f32::from_bits(TITLE_FOV.load(Ordering::Relaxed)).to_degrees();
     let (hits, misses) = (c.hits.load(Ordering::Relaxed), c.misses.load(Ordering::Relaxed));
-    let wide = WIDE.load(Ordering::Relaxed) && !c.banned.load(Ordering::Relaxed) && makes_the_frame(hits, misses);
-    let out = if wide {
+    let target = held_target(wide_target(
+        WIDE.load(Ordering::Relaxed),
+        f32::from_bits(HEADSET_FOV.load(Ordering::Relaxed)),
+        RENDER_HEIGHT.load(Ordering::Relaxed),
+    ));
+    let wide = target.is_some() && !c.banned.load(Ordering::Relaxed) && makes_the_frame(hits, misses);
+    let out = if let Some(target) = target.filter(|_| wide) {
         let usual = match f32::from_bits(USUAL_FOV.load(Ordering::Relaxed)) {
             u if u > 1.0 && fov <= u => u + (fov - u) * 0.0005,
             _ => fov,
         };
         USUAL_FOV.store(usual.to_bits(), Ordering::Relaxed);
-        widened(fov, usual, f32::from_bits(HEADSET_FOV.load(Ordering::Relaxed)))
+        widened(fov, usual, target)
     } else {
         fov
     };
@@ -1228,6 +1291,38 @@ mod tests {
         c.last[0][1] = 0.5;
         c.recentred(0.2);
         assert!(close(c.offset, 0.3) && close(c.last[0][1], 0.3));
+    }
+
+    #[test]
+    fn the_auto_full_view_stays_as_sharp_as_the_headset() {
+        // Off, on, degrees (no more than the headset's).
+        assert_eq!(wide_target(0, 103.0, 1440), None);
+        assert_eq!(wide_target(1, 103.0, 1440), Some(103.0));
+        assert_eq!(wide_target(80, 103.0, 1440), Some(80.0));
+        assert_eq!(wide_target(120, 103.0, 1440), Some(103.0));
+        // Auto: 4K at DLSS quality (1440 tall) about 60 degrees, DLAA at 4K about 81, 5120x2880 DLAA
+        // about 98, 6400x3600 all the headset's; none before a frame is seen.
+        assert_eq!(wide_target(WIDE_AUTO, 103.0, 1440), Some(59.0));
+        assert_eq!(wide_target(WIDE_AUTO, 103.0, 2160), Some(81.0));
+        assert_eq!(wide_target(WIDE_AUTO, 103.0, 2880), Some(98.0));
+        assert_eq!(wide_target(WIDE_AUTO, 103.0, 3600), Some(103.0));
+        assert_eq!(wide_target(WIDE_AUTO, 103.0, 0), None);
+        // At the middle, those keep about 22 of the game's pixels a degree.
+        for h in [1440u32, 2160, 2880] {
+            let tall = wide_target(WIDE_AUTO, 150.0, h).expect("auto");
+            let focal = h as f32 * 0.5 / (tall.to_radians() * 0.5).tan();
+            let per_degree = focal * std::f32::consts::PI / 180.0;
+            assert!((per_degree - SHARP_PIXELS_A_DEGREE).abs() < 0.5, "{h}: {per_degree}");
+        }
+    }
+
+    #[test]
+    fn the_full_views_choice_reads_its_values() {
+        for (value, wide) in [(Some(0.0), 0), (Some(1.0), 1), (Some(2.0), WIDE_AUTO), (None, WIDE_AUTO), (Some(80.0), 80), (Some(5.0), WIDE_AUTO)] {
+            ask_wide(value);
+            assert_eq!(WIDE.load(Ordering::Relaxed), wide, "{value:?}");
+        }
+        ask_wide(None);
     }
 
     #[test]

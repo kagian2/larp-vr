@@ -104,7 +104,7 @@ How it works: head turns drive the game's camera 1:1 (look behind you and the ca
 | `LARP_VR_RES` | `0.3`–`2` | `1` | Headset resolution, times the runtime's recommended. |
 | `LARP_VR_WORLD_DIM` | `0`–`1` | `0.85` | Brightness of the remembered surroundings (outside the current frame). |
 | `LARP_VR_COMFORT` | `0`–`1` / `off` | `0.7` | How dark the view's edges grow while the stick turns the player (a comfort tunnel). |
-| `LARP_VR_FULL_VIEW` | `0` / `1` | `1` | The game draws as wide as the headset shows (its perspective setter widened for the calls found to make the frame's view; game build 1.0.2.1). |
+| `LARP_VR_FULL_VIEW` | `auto`, `on`, `off`, or degrees tall (`30`-`150`) | `auto` | How wide the game draws with a headset (its perspective setter widened for the calls found to make the frame's view; game build 1.0.2.1). `auto`: as wide as keeps about 22 of the upscaler's input pixels a degree at the middle (a higher resolution or DLAA draws wider), up to all the headset shows; `on`: all the headset shows; past what it draws, the panorama of earlier frames. |
 | `LARP_VR_HUD_PANEL` | `0` / `1` | `1` | The game's HUD (its own display plane) on a panel floating in front of you, the crosshair kept where the frame looked; not painted on the world. |
 | `LARP_VR_LEAN` | `0` / `1` | `1` | Leaning and ducking move the view (parallax from the game's depth). |
 | `LARP_VR_MENU_SCREEN` | `0` / `1` | `1` | Menus, the map, cutscenes and loading show on a flat screen in front of you. |
