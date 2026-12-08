@@ -563,6 +563,9 @@ struct Caller {
     wide_hits: AtomicU32,
     wide_misses: AtomicU32,
     banned: AtomicBool,
+    /// Its last call's field of view as given and as set (degrees, bits).
+    given: AtomicU32,
+    set: AtomicU32,
 }
 
 static SEEN: [Caller; CALLERS] = [const {
@@ -573,6 +576,8 @@ static SEEN: [Caller; CALLERS] = [const {
         wide_hits: AtomicU32::new(0),
         wide_misses: AtomicU32::new(0),
         banned: AtomicBool::new(false),
+        given: AtomicU32::new(0),
+        set: AtomicU32::new(0),
     }
 }; CALLERS];
 /// The usual field of view of the widened calls (degrees, bits): follows a wider one at once, a narrower
@@ -597,11 +602,57 @@ fn makes_the_frame(hits: u32, misses: u32) -> bool {
     hits >= 40 && misses.saturating_mul(8) <= hits
 }
 
+/// Whether a call's field of view `fov` is the widened camera's own lens (`usual`, 0 before one is
+/// widened). The title sets the frame's camera from several places (its current and previous frame,
+/// the passes that keep a history of their own, as the lighting's); once one is widened the frame
+/// reports the wider view and the others never match it again, so each is widened by its lens: a
+/// camera left narrow while the picture is wide puts every history in the wrong place (smears,
+/// textures stuck, most in the dark where the lighting's history counts most).
+fn same_lens(fov: f32, usual: f32) -> bool {
+    usual > 1.0 && (fov - usual).abs() < 0.05
+}
+
 /// The wider field of view (degrees) for `fov`, whose usual is `usual`, to fill `headset` degrees.
 fn widened(fov: f32, usual: f32, headset: f32) -> f32 {
     let k = (headset.to_radians() * 0.5).tan() / (usual.max(1.0).to_radians() * 0.5).tan();
     let out = 2.0 * ((fov.to_radians() * 0.5).tan() * k.max(1.0)).atan();
     out.to_degrees().clamp(fov, 150.0)
+}
+
+/// Once, a minute into the full view: every caller of the perspective setter, what it gave and was set,
+/// and how often its view was the frame's (for a camera left out).
+fn report_callers() {
+    static SINCE: AtomicU64 = AtomicU64::new(0);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.load(Ordering::Relaxed) || f32::from_bits(USUAL_FOV.load(Ordering::Relaxed)) <= 1.0 {
+        return;
+    }
+    let now = now_us();
+    let since = SINCE.load(Ordering::Relaxed);
+    if since == 0 {
+        SINCE.store(now, Ordering::Relaxed);
+        return;
+    }
+    if now.saturating_sub(since) < 60_000_000 || DONE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    for c in &SEEN {
+        let at = c.at.load(Ordering::Relaxed);
+        if at == 0 {
+            continue;
+        }
+        tracing::info!(
+            caller = format_args!("{at:#x}"),
+            given = f32::from_bits(c.given.load(Ordering::Relaxed)),
+            set = f32::from_bits(c.set.load(Ordering::Relaxed)),
+            hits = c.hits.load(Ordering::Relaxed),
+            misses = c.misses.load(Ordering::Relaxed),
+            wide_hits = c.wide_hits.load(Ordering::Relaxed),
+            wide_misses = c.wide_misses.load(Ordering::Relaxed),
+            banned = c.banned.load(Ordering::Relaxed),
+            "vr: perspective caller"
+        );
+    }
 }
 
 /// The full view's field of view now: `wanted` once it differs by 2 degrees or more from the one held
@@ -642,7 +693,10 @@ pub fn view_fov(at: usize, fov: f32, aspect: f32) -> f32 {
         f32::from_bits(HEADSET_FOV.load(Ordering::Relaxed)),
         RENDER_HEIGHT.load(Ordering::Relaxed),
     ));
-    let wide = target.is_some() && !c.banned.load(Ordering::Relaxed) && makes_the_frame(hits, misses);
+    let usual_now = f32::from_bits(USUAL_FOV.load(Ordering::Relaxed));
+    let wide = target.is_some()
+        && !c.banned.load(Ordering::Relaxed)
+        && (makes_the_frame(hits, misses) || same_lens(fov, usual_now));
     let out = if let Some(target) = target.filter(|_| wide) {
         let usual = match f32::from_bits(USUAL_FOV.load(Ordering::Relaxed)) {
             u if u > 1.0 && fov <= u => u + (fov - u) * 0.0005,
@@ -674,6 +728,9 @@ pub fn view_fov(at: usize, fov: f32, aspect: f32) -> f32 {
             }
         }
     }
+    c.given.store(fov.to_bits(), Ordering::Relaxed);
+    c.set.store(out.to_bits(), Ordering::Relaxed);
+    report_callers();
     out
 }
 
@@ -1314,6 +1371,18 @@ mod tests {
             let per_degree = focal * std::f32::consts::PI / 180.0;
             assert!((per_degree - SHARP_PIXELS_A_DEGREE).abs() < 0.5, "{h}: {per_degree}");
         }
+    }
+
+    #[test]
+    fn every_call_of_the_widened_cameras_lens_is_widened() {
+        // Before any is widened: none by its lens.
+        assert!(!same_lens(54.0, 0.0));
+        // The lens widened (54 degrees): another caller giving it is the same camera; a zoom or another
+        // camera is not.
+        assert!(same_lens(54.0, 54.0));
+        assert!(same_lens(54.02, 54.0));
+        assert!(!same_lens(40.0, 54.0));
+        assert!(!same_lens(70.0, 54.0));
     }
 
     #[test]
