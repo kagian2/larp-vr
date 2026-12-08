@@ -540,6 +540,9 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// The options VR sets where the settings file leaves them out: key and choice.
+const VR_DEFAULTS: [(&str, &str); 3] = [("motion_blur", "off"), ("vrs_enabled", "off"), ("upscaler_mode", "native")];
+
 pub fn load(path: PathBuf) {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -607,6 +610,23 @@ pub fn load(path: PathBuf) {
                 e.key,
                 file::values(o.def)
             ),
+        }
+    }
+    // With a headset, what keeps the picture clean there, for the options the file leaves out (the menu
+    // changes them as ever): the title's motion blur smears every turn of the head, variable-rate
+    // shading shows as blocks once the view is widened, and native-size DLSS (DLAA) keeps detail the
+    // headset's lenses magnify.
+    if larp_gpu::vr::wanted() {
+        let in_file: Vec<&str> = file.entries().map(|e| e.key).collect();
+        for (key, text) in VR_DEFAULTS {
+            if in_file.contains(&key) {
+                continue;
+            }
+            if let Some(o) = opts.iter_mut().find(|o| o.def.key == key)
+                && let Some(i) = o.def.choices.iter().position(|c| c.text == text)
+            {
+                o.wanted = Some(i);
+            }
         }
     }
     for o in &mut opts {
@@ -1063,6 +1083,19 @@ fn thread() -> String {
     // SAFETY: a plain query.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
+}
+
+#[cfg(test)]
+mod vr_defaults_tests {
+    use super::*;
+
+    #[test]
+    fn every_vr_default_is_an_option_and_one_of_its_choices() {
+        for (key, text) in VR_DEFAULTS {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("no option {key}"));
+            assert!(def.choices.iter().any(|c| c.text == text), "{key} has no choice {text}");
+        }
+    }
 }
 
 #[cfg(test)]

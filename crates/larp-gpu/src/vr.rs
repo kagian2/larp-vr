@@ -497,7 +497,7 @@ struct Bob {
 
 static BOB: Mutex<Option<Bob>> = Mutex::new(None);
 
-/// The bob of a camera at `height` now (meters, at most 12 cm either way).
+/// The bob of a camera at `height` now (meters, at most 6 cm either way: more shows as edges sliding).
 fn bob_of(bob: &mut Option<Bob>, height: f32, now: u64) -> f32 {
     let Some(b) = bob.as_mut() else {
         *bob = Some(Bob { height, rate: 0.0, at_us: now });
@@ -514,7 +514,7 @@ fn bob_of(bob: &mut Option<Bob>, height: f32, now: u64) -> f32 {
     }
     b.height = predicted + 0.08 * residual;
     b.rate += 0.004 * residual / dt;
-    (height - b.height).clamp(-0.12, 0.12)
+    (height - b.height).clamp(-0.06, 0.06)
 }
 
 /// Whether the head's lean moves the view (its depth is copied for it).
