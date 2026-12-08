@@ -70,6 +70,11 @@ static WORLD_SCALE: LazyLock<f32> =
 static FOV_OVERRIDE: LazyLock<Option<f32>> = LazyLock::new(|| parse_in(env("LARP_VR_FOV").as_deref(), 10.0..=150.0));
 static RES_SCALE: LazyLock<f32> = LazyLock::new(|| parse_in(env("LARP_VR_RES").as_deref(), 0.3..=2.0).unwrap_or(1.0));
 static DIM: LazyLock<f32> = LazyLock::new(|| parse_in(env("LARP_VR_WORLD_DIM").as_deref(), 0.0..=1.0).unwrap_or(0.85));
+/// How dark the edges of the view grow while the stick turns the player (`LARP_VR_COMFORT`, 0-1; 0 off).
+static COMFORT: LazyLock<f32> = LazyLock::new(|| match env("LARP_VR_COMFORT").as_deref() {
+    Some(v) if !parse_on(Some(v), true) => 0.0,
+    v => parse_in(v, 0.0..=1.0).unwrap_or(0.7),
+});
 
 /// Whether VR was asked for (`LARP_VR=1`).
 pub fn wanted() -> bool {
@@ -150,12 +155,14 @@ static HEAD: Mutex<Option<Head>> = Mutex::new(None);
 static RECENTRED: AtomicBool = AtomicBool::new(false);
 /// The head's yaw and pitch last given to the title, and the yaws given before (newest first).
 static GIVEN: Mutex<Option<(f32, f32)>> = Mutex::new(None);
-static GIVEN_YAWS: Mutex<VecDeque<f32>> = Mutex::new(VecDeque::new());
+static GIVEN_YAWS: Mutex<VecDeque<(f32, f32)>> = Mutex::new(VecDeque::new());
 
 /// The change of the head's yaw and pitch (radians; yaw left and pitch up positive) since the last call,
 /// for the title's camera; `None` while the headset is not tracking. `fresh`: the camera was not asked for
-/// lately (menus), so the head's motion meanwhile is not given.
-pub fn take_head_delta(fresh: bool) -> Option<(f32, f32)> {
+/// lately (menus), so the head's motion meanwhile is not given. `hold_pitch` (first person): the camera's
+/// pitch is also pulled toward the head's own, once the title's pitch is known to follow it, so that it
+/// does not drift from where the head looks.
+pub fn take_head_delta(fresh: bool, hold_pitch: bool) -> Option<(f32, f32)> {
     let head = (*held(&HEAD))?;
     let mut given = held(&GIVEN);
     let recentred = RECENTRED.swap(false, Ordering::AcqRel);
@@ -165,10 +172,15 @@ pub fn take_head_delta(fresh: bool) -> Option<(f32, f32)> {
     };
     *given = Some((head.yaw, head.pitch));
     drop(given);
-    let mut yaws = held(&GIVEN_YAWS);
-    yaws.push_front(head.yaw);
-    yaws.truncate(8);
-    Some(if *PITCH { delta } else { (delta.0, 0.0) })
+    let mut given = held(&GIVEN_YAWS);
+    given.push_front((head.yaw, head.pitch));
+    given.truncate(8);
+    drop(given);
+    if !*PITCH {
+        return Some((delta.0, 0.0));
+    }
+    let pull = if hold_pitch { held(&CALIBRATION).take_pitch_error().map_or(0.0, |e| (e * 0.3).clamp(-0.03, 0.03)) } else { 0.0 };
+    Some((delta.0, delta.1 + pull))
 }
 
 /// The title's vertical field of view (radians, as bits; 0: not seen), from its upscaler dispatch.
@@ -193,9 +205,18 @@ struct Calibration {
     last: [[f32; 4]; 2],
     moves: [[f32; 4]; 2],
     seen: u32,
-    /// The pairing taken: the sense (1 or -1) and the offset of the room's yaw over the panorama's.
+    /// The pairing taken: the sense (1 or -1), the lag, and the offset of the room's yaw over the
+    /// panorama's.
     sense: f32,
+    lag: usize,
     offset: f32,
+    /// At the lag taken: how much the head's pitch less the camera's moves, and the same with the sum
+    /// (the title's pitch the other way), as running means; the last difference, not yet used.
+    pitch_moves: [f32; 2],
+    pitch_last: [f32; 2],
+    pitch_error: Option<f32>,
+    /// The pairing was told once (`println`).
+    told: bool,
 }
 
 impl Calibration {
@@ -207,18 +228,30 @@ impl Calibration {
         moves: [[0.0; 4]; 2],
         seen: 0,
         sense: 1.0,
+        lag: 1,
         offset: 0.0,
+        pitch_moves: [0.0; 2],
+        pitch_last: [0.0; 2],
+        pitch_error: None,
+        told: false,
     };
 
-    /// A camera read: its heading paired with the yaws given (newest first).
-    fn camera(&mut self, heading: f32, pitch: f32, yaws: &[f32], now: u64) {
+    /// The head's pitch less the camera's at the last camera read, once the title's pitch is known to
+    /// follow the head's (taken once).
+    fn take_pitch_error(&mut self) -> Option<f32> {
+        let follows = self.seen >= 60 && self.pitch_moves[0] < self.pitch_moves[1] * 0.7;
+        self.pitch_error.take().filter(|_| follows)
+    }
+
+    /// A camera read: its heading and pitch paired with the yaws and pitches given (newest first).
+    fn camera(&mut self, heading: f32, pitch: f32, given: &[(f32, f32)], now: u64) {
         (self.heading, self.pitch, self.at_us) = (heading, pitch, now);
-        if yaws.len() < 4 {
+        if given.len() < 4 {
             return;
         }
         for (s, sense) in [1.0f32, -1.0].into_iter().enumerate() {
             for lag in 0..4 {
-                let offset = wrap(yaws[lag] - sense * heading);
+                let offset = wrap(given[lag].0 - sense * heading);
                 let moved = wrap(offset - self.last[s][lag]).abs();
                 self.moves[s][lag] = if self.seen == 0 { moved } else { self.moves[s][lag] * 0.97 + moved * 0.03 };
                 self.last[s][lag] = offset;
@@ -237,7 +270,27 @@ impl Calibration {
             }
         }
         self.sense = if best.0 == 0 { 1.0 } else { -1.0 };
+        self.lag = best.1;
         self.offset = self.last[best.0][best.1];
+        // Pitch at the same lag: the title's own sense is the one whose difference holds still.
+        let head = given[self.lag].1;
+        for (i, d) in [head - pitch, head + pitch].into_iter().enumerate() {
+            let moved = (d - self.pitch_last[i]).abs();
+            self.pitch_moves[i] = if self.seen <= 1 { moved } else { self.pitch_moves[i] * 0.97 + moved * 0.03 };
+            self.pitch_last[i] = d;
+        }
+        self.pitch_error = Some(head - pitch);
+        if self.seen == 120 && !self.told {
+            self.told = true;
+            let follows = self.pitch_moves[0] < self.pitch_moves[1] * 0.7;
+            tracing::info!(sense = self.sense, lag = self.lag, moves = ?self.moves, pitch_follows = follows, "vr: the game's camera matched to the head");
+            println!(
+                "vr             camera matched: turning {}, {} hand-out(s) behind, pitch {}",
+                if self.sense > 0.0 { "same way" } else { "mirrored" },
+                self.lag,
+                if follows { "follows the head" } else { "not matched" }
+            );
+        }
     }
 }
 
@@ -246,8 +299,8 @@ static CALIBRATION: Mutex<Calibration> = Mutex::new(Calibration::NEW);
 /// The title's camera of the frame whose upscaler dispatch is being recorded (a title thread).
 pub(crate) fn frame_camera(matrix: &[[f32; 4]; 4]) {
     let Some((heading, pitch)) = camera_angles(matrix) else { return };
-    let yaws: Vec<f32> = held(&GIVEN_YAWS).iter().copied().collect();
-    held(&CALIBRATION).camera(heading, pitch, &yaws, now_us());
+    let given: Vec<(f32, f32)> = held(&GIVEN_YAWS).iter().copied().collect();
+    held(&CALIBRATION).camera(heading, pitch, &given, now_us());
 }
 
 /// Where the frame now presented looked, in the panorama's directions, and the room's yaw over the
@@ -593,6 +646,8 @@ fn run(device: &ID3D12Device) -> Result<(), String> {
 
     let mut events = xr::EventDataBuffer::new();
     let mut running = false;
+    // The last offset, when (us), and the vignette's strength.
+    let mut comfort = (0.0f32, now_us(), 0.0f32);
     loop {
         while let Some(event) = instance.poll_event(&mut events).map_err(|e| format!("events: {e}"))? {
             match event {
@@ -666,6 +721,15 @@ fn run(device: &ID3D12Device) -> Result<(), String> {
                 tans: [v.fov.angle_left.tan(), v.fov.angle_right.tan(), v.fov.angle_up.tan(), v.fov.angle_down.tan()],
             }
         });
+        // Comfort: the stick's turn moves the room's offset over the world; while it does, the view's
+        // edges darken (a tunnel), which keeps artificial turning from making the player sick.
+        let now = now_us();
+        let dt = (now.saturating_sub(comfort.1) as f32 * 1e-6).clamp(1e-4, 0.1);
+        let rate = wrap(published.offset - comfort.0).abs() / dt;
+        let target = *COMFORT * ((rate - 0.25) / 1.0).clamp(0.0, 1.0);
+        comfort.2 += (target - comfort.2) * if target > comfort.2 { (dt * 12.0).min(1.0) } else { (dt * 3.0).min(1.0) };
+        comfort.0 = published.offset;
+        comfort.1 = now;
         let list = &gpu.list;
         // SAFETY: our open list; the output in unordered access between lists; the image in
         // `RENDER_TARGET` as OpenXR hands it, left so.
@@ -680,6 +744,7 @@ fn run(device: &ID3D12Device) -> Result<(), String> {
                 &output,
                 eye,
                 *DIM,
+                comfort.2,
             )
             .ok_or("the headset's passes")?;
             list.ResourceBarrier(&[
@@ -763,20 +828,26 @@ mod tests {
     fn calibration_finds_the_pairing_whose_offset_holds_still() {
         let mut c = Calibration::NEW;
         // The head sweeps; the camera follows it one hand-out late, turned the other way, 1 rad apart.
-        let mut yaws: VecDeque<f32> = VecDeque::new();
+        // Pitch follows the head the same way, 0.1 rad low.
+        let mut given: VecDeque<(f32, f32)> = VecDeque::new();
         for i in 0..200 {
-            let yaw = (i as f32 * 0.05).sin();
-            yaws.push_front(yaw);
-            yaws.truncate(8);
-            if yaws.len() < 2 {
+            let t = i as f32 * 0.05;
+            given.push_front((t.sin(), 0.5 * (t * 0.7).sin()));
+            given.truncate(8);
+            if given.len() < 2 {
                 continue;
             }
-            let heading = -(yaws[1] - 1.0);
-            let list: Vec<f32> = yaws.iter().copied().collect();
-            c.camera(heading, 0.0, &list, i);
+            let heading = -(given[1].0 - 1.0);
+            let pitch = given[1].1 - 0.1;
+            let list: Vec<(f32, f32)> = given.iter().copied().collect();
+            c.camera(heading, pitch, &list, i);
         }
         assert_eq!(c.sense, -1.0);
+        assert_eq!(c.lag, 1);
         assert!(close(c.offset, 1.0), "offset {}", c.offset);
+        let error = c.take_pitch_error().expect("pitch follows");
+        assert!(close(error, 0.1), "pitch error {error}");
+        assert!(c.take_pitch_error().is_none(), "taken once");
     }
 
     #[test]

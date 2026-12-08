@@ -169,6 +169,7 @@ cbuffer Constants : register(b0)
     uint eye;        // which eye: its half of `frames` and of the output
     uint2 osz;       // one eye's part of the output
     float dim;       // the panorama's brightness (what it shows is older)
+    float vignette;  // 0-1: the view's edges darkened while the stick turns the player (comfort)
 };
 
 Texture2D<float4> frames : register(t0);
@@ -204,6 +205,11 @@ void main(uint3 id : SV_DispatchThreadID)
             const float3 now = frames.SampleLevel(linearClamp, float2(u, 0.5 - 0.5 * t.y), 0).rgb;
             color = lerp(color, now, saturate(edge / 0.03));
         }
+    }
+    if (vignette > 0.0) {
+        // Around the eye's own straight ahead, so the tunnel stays centred in each lens.
+        const float r = length(ray.xy / -ray.z) / max(max(abs(tans.x), tans.y), max(tans.z, abs(tans.w)));
+        color *= 1.0 - vignette * smoothstep(0.25, 0.85, r);
     }
     output[uint2(id.x + eye * osz.x, id.y)] = float4(color, 1.0);
 }

@@ -488,6 +488,7 @@ pub(crate) unsafe fn record_compose(
     output: &ID3D12Resource,
     size: [u32; 2],
     dim: f32,
+    vignette: f32,
 ) -> Option<()> {
     let passes = passes(device)?;
     let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -503,7 +504,7 @@ pub(crate) unsafe fn record_compose(
         words.0[13] = index as u32;
         words.0[14] = size[0];
         words.0[15] = size[1];
-        words.put(16, &[dim]);
+        words.put(16, &[dim, vignette]);
         // SAFETY: the caller's open list; the scene shared; the output in unordered access.
         unsafe { passes.run(list, COMPOSE, &words, table, [size[0].div_ceil(8), size[1].div_ceil(8)]) };
     }

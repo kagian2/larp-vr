@@ -103,6 +103,9 @@ How it works: head turns drive the game's camera 1:1 (look behind you and the ca
 | `LARP_VR_3D_SCALE` | `0`–`20` | `1` | Depth strength: `1` life size; higher makes the world look smaller and deeper. |
 | `LARP_VR_RES` | `0.3`–`2` | `1` | Headset resolution, times the runtime's recommended. |
 | `LARP_VR_WORLD_DIM` | `0`–`1` | `0.85` | Brightness of the remembered surroundings (outside the current frame). |
+| `LARP_VR_COMFORT` | `0`–`1` / `off` | `0.7` | How dark the view's edges grow while the stick turns the player (a comfort tunnel). |
+
+First person in VR is the layer's own `LARP_FIRST_PERSON=1` (or F7). While it is on, the camera's pitch is also held to the head's once the game's pitch is seen to follow it.
 | `LARP_VR_FOV` | degrees `10`–`150` | the game's own with DLSS/FSR on (else `55`) | The game's vertical field of view, where the upscaler does not give it. |
 | `LARP_VR_PITCH` | `1` / `0` | `1` | `0`: only yaw follows the head; pitch stays on the stick. |
 | `LARP_VR_LOADER` | path | beside `larp.exe` | Where `openxr_loader.dll` is. |

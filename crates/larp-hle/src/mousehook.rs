@@ -272,7 +272,7 @@ fn head_look(block: usize, last: u64) {
         if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
             (h, p)
         } else {
-            let Some((h, p)) = larp_gpu::vr::take_head_delta(fresh) else {
+            let Some((h, p)) = larp_gpu::vr::take_head_delta(fresh, crate::firstperson::on()) else {
                 return;
             };
             *latch = (block, now, h, p);
