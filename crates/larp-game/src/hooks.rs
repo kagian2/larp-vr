@@ -1306,6 +1306,15 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    /// The viewport's perspective setter, `(viewport, vertical fov in
+    /// degrees, aspect (0: the viewport's), near, far, flag)`: it stores the
+    /// four at +0x6D0 (near, far, fov, aspect; the layout of the frame's
+    /// [`Viewports`] record), takes the tangent of half the field of view,
+    /// and tail-calls the rebuild of the viewport's matrices and frustum.
+    /// Pushes rsi, then `sub rsp, 30h`. With a headset (`larp_gpu::vr`), the
+    /// field of view of the calls that make the frame's view is widened to
+    /// the headset's.
+    pub view_perspective: Option<Function>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2025,6 +2034,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    view_perspective: Some(Function { rva: 0x51D_15D0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },

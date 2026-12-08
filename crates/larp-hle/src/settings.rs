@@ -356,6 +356,7 @@ fn ours(target: Target, value: Option<f64>) {
                 VrOption::Depth => larp_gpu::vr::ask_depth(v),
                 VrOption::Lean => larp_gpu::vr::ask_lean(v.map(|v| v >= 0.5)),
                 VrOption::MenuScreen => larp_gpu::vr::ask_menu_screen(v.map(|v| v >= 0.5)),
+                VrOption::Wide => larp_gpu::vr::ask_wide(v.map(|v| v >= 0.5)),
             }
         }
         Target::Language => {

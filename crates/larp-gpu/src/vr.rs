@@ -30,7 +30,7 @@
 //! active OpenXR runtime.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -77,6 +77,7 @@ static COMFORT: AtomicU32 = AtomicU32::new(0x3F33_3333); // 0.7
 static DEPTH_SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0
 static LEAN_ON: AtomicBool = AtomicBool::new(true);
 static MENU_SCREEN: AtomicBool = AtomicBool::new(true);
+static WIDE: AtomicBool = AtomicBool::new(true);
 
 fn comfort_strength() -> f32 {
     f32::from_bits(COMFORT.load(Ordering::Relaxed))
@@ -99,6 +100,11 @@ pub fn ask_depth(value: Option<f32>) {
 /// The settings' lean switch (`None`: on).
 pub fn ask_lean(on: Option<bool>) {
     LEAN_ON.store(on.unwrap_or(true), Ordering::Relaxed);
+}
+
+/// The settings' full-field-of-view switch (`None`: on).
+pub fn ask_wide(on: Option<bool>) {
+    WIDE.store(on.unwrap_or(true), Ordering::Relaxed);
 }
 
 /// The settings' menu-screen switch (`None`: on).
@@ -423,6 +429,117 @@ fn screen_view(aspect: f32) -> Option<View> {
     let yaw = *screen.get_or_insert_with(|| held(&HEAD).map_or(0.0, |h| h.yaw));
     let tan_h = 0.78f32;
     Some(View { yaw, pitch: 0.0, tan_h, tan_v: tan_h / aspect.max(0.1) })
+}
+
+// ----------------------------------------------------- field of view --
+//
+// The game draws about 55 degrees; the headset shows about 100. The title's viewport perspective setter
+// (`apps/larp` `view_perspective`) hands us each call's field of view and its caller. Which callers make
+// the frame's view is learnt: their stored field of view is the one the frame's upscaler dispatch then
+// reports. Those calls get a wider one: the tangent scaled so the usual view fills the headset's height
+// (a zoom stays a zoom), which the title's matrices and culling then follow. A caller widened whose wider
+// field of view never reaches the frame is given up. Nothing while a menu shows or the option is off.
+
+/// The headset's vertical field of view, degrees, with a margin for the head's turn between frames.
+static HEADSET_FOV: AtomicU32 = AtomicU32::new(0x42C8_0000); // 100.0
+const CALLERS: usize = 32;
+
+/// One caller of the perspective setter: its return address and what was seen of it (as bits of f32
+/// where a float): calls whose stored field of view the frame then had, calls whose it did not; since it
+/// was widened, the same; given up.
+struct Caller {
+    at: AtomicUsize,
+    hits: AtomicU32,
+    misses: AtomicU32,
+    wide_hits: AtomicU32,
+    wide_misses: AtomicU32,
+    banned: AtomicBool,
+}
+
+static SEEN: [Caller; CALLERS] = [const {
+    Caller {
+        at: AtomicUsize::new(0),
+        hits: AtomicU32::new(0),
+        misses: AtomicU32::new(0),
+        wide_hits: AtomicU32::new(0),
+        wide_misses: AtomicU32::new(0),
+        banned: AtomicBool::new(false),
+    }
+}; CALLERS];
+/// The usual field of view of the widened calls (degrees, bits): follows a wider one at once, a narrower
+/// (a zoom) over a minute.
+static USUAL_FOV: AtomicU32 = AtomicU32::new(0);
+
+fn caller(at: usize) -> Option<&'static Caller> {
+    for c in &SEEN {
+        let now = c.at.load(Ordering::Relaxed);
+        if now == at {
+            return Some(c);
+        }
+        if now == 0 && c.at.compare_exchange(0, at, Ordering::Relaxed, Ordering::Relaxed).map_or_else(|v| v == at, |_| true) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// Whether a caller's calls make the frame's view: most of its stored fields of view were the frame's.
+fn makes_the_frame(hits: u32, misses: u32) -> bool {
+    hits >= 40 && misses.saturating_mul(8) <= hits
+}
+
+/// The wider field of view (degrees) for `fov`, whose usual is `usual`, to fill `headset` degrees.
+fn widened(fov: f32, usual: f32, headset: f32) -> f32 {
+    let k = (headset.to_radians() * 0.5).tan() / (usual.max(1.0).to_radians() * 0.5).tan();
+    let out = 2.0 * ((fov.to_radians() * 0.5).tan() * k.max(1.0)).atan();
+    out.to_degrees().clamp(fov, 150.0)
+}
+
+/// At the title's perspective setter, from its return address `at`: the vertical field of view (degrees)
+/// to set in place of `fov`.
+pub fn view_fov(at: usize, fov: f32, aspect: f32) -> f32 {
+    if !*WANTED || !RUNNING.load(Ordering::Relaxed) || menu_now() || !fov.is_finite() || !(15.0..=110.0).contains(&fov) {
+        return fov;
+    }
+    if aspect != 0.0 && !(1.1..=2.7).contains(&aspect) {
+        return fov;
+    }
+    let Some(c) = caller(at) else { return fov };
+    let frame = f32::from_bits(TITLE_FOV.load(Ordering::Relaxed)).to_degrees();
+    let (hits, misses) = (c.hits.load(Ordering::Relaxed), c.misses.load(Ordering::Relaxed));
+    let wide = WIDE.load(Ordering::Relaxed) && !c.banned.load(Ordering::Relaxed) && makes_the_frame(hits, misses);
+    let out = if wide {
+        let usual = match f32::from_bits(USUAL_FOV.load(Ordering::Relaxed)) {
+            u if u > 1.0 && fov <= u => u + (fov - u) * 0.0005,
+            _ => fov,
+        };
+        USUAL_FOV.store(usual.to_bits(), Ordering::Relaxed);
+        widened(fov, usual, f32::from_bits(HEADSET_FOV.load(Ordering::Relaxed)))
+    } else {
+        fov
+    };
+    // What the frame reports is a frame or more behind; a mismatch now and then is a change of view.
+    let hit = frame.is_finite() && (frame - out).abs() < 0.05;
+    let (h, m) = if wide { (&c.wide_hits, &c.wide_misses) } else { (&c.hits, &c.misses) };
+    if hit { h.fetch_add(1, Ordering::Relaxed) } else { m.fetch_add(1, Ordering::Relaxed) };
+    if h.load(Ordering::Relaxed) + m.load(Ordering::Relaxed) > 400 {
+        h.store(h.load(Ordering::Relaxed) / 2, Ordering::Relaxed);
+        m.store(m.load(Ordering::Relaxed) / 2, Ordering::Relaxed);
+    }
+    if wide {
+        let (wh, wm) = (c.wide_hits.load(Ordering::Relaxed), c.wide_misses.load(Ordering::Relaxed));
+        if wh + wm >= 120 && wh * 5 < wh + wm {
+            c.banned.store(true, Ordering::Relaxed);
+            tracing::warn!(caller = format_args!("{at:#x}"), "vr: a widened view never reached the frame; that caller keeps the game's field of view");
+        } else if wh == 60 && wm < 30 {
+            static ONCE: AtomicBool = AtomicBool::new(false);
+            if !ONCE.swap(true, Ordering::Relaxed) {
+                tracing::info!(fov, out, "vr: the game's view widened to the headset's");
+                println!("vr             full view: the game now draws {out:.0} degrees (it drew {fov:.0})");
+            }
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------- the scene --
@@ -845,6 +962,10 @@ fn run(device: &ID3D12Device) -> Result<(), String> {
         if (0.04..=0.09).contains(&ipd) {
             IPD.store(ipd.to_bits(), Ordering::Relaxed);
         }
+        let tall = located.iter().take(2).map(|v| (v.fov.angle_up - v.fov.angle_down).abs().to_degrees()).fold(0.0f32, f32::max);
+        if (40.0..=170.0).contains(&tall) {
+            HEADSET_FOV.store((tall + 10.0).clamp(60.0, 140.0).to_bits(), Ordering::Relaxed);
+        }
 
         let index = swapchain.acquire_image().map_err(|e| format!("acquire: {e}"))? as usize;
         swapchain.wait_image(xr::Duration::INFINITE).map_err(|e| format!("wait image: {e}"))?;
@@ -981,6 +1102,18 @@ mod tests {
         c.last[0][1] = 0.5;
         c.recentred(0.2);
         assert!(close(c.offset, 0.3) && close(c.last[0][1], 0.3));
+    }
+
+    #[test]
+    fn widening_fills_the_headset_and_keeps_a_zoom() {
+        // The usual 55 degrees becomes the headset's 100; a zoom to 30 stays narrower than that.
+        assert!(close(widened(55.0, 55.0, 100.0), 100.0));
+        let zoom = widened(30.0, 55.0, 100.0);
+        assert!(zoom > 30.0 && zoom < 70.0, "{zoom}");
+        // Never narrower than asked, never past 150.
+        assert!(close(widened(80.0, 80.0, 60.0), 80.0));
+        assert!(widened(109.0, 50.0, 140.0) <= 150.0);
+        assert!(makes_the_frame(40, 5) && !makes_the_frame(40, 6) && !makes_the_frame(39, 0));
     }
 
     #[test]

@@ -2458,6 +2458,60 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The viewport's perspective setter as it was (`larp_game::hooks::Hooks::view_perspective`).
+static VIEW_PERSPECTIVE: AtomicUsize = AtomicUsize::new(0);
+
+type Perspective = extern "system" fn(usize, f32, f32, f32, f32, usize) -> usize;
+
+/// The perspective setter's arguments, with the address its caller returns to: the field of view
+/// as the headset asks (`larp_gpu::vr::view_fov`), then the setter as it was.
+extern "system" fn view_perspective_hooked(view: usize, fov: f32, aspect: f32, near: f32, far: f32, flag: usize, caller: usize) -> usize {
+    let fov = larp_gpu::vr::view_fov(caller, fov, aspect);
+    // SAFETY: the setter as it was, placed by `view_perspective` before the title ran.
+    let original = unsafe { std::mem::transmute::<usize, Perspective>(VIEW_PERSPECTIVE.load(Ordering::Acquire)) };
+    original(view, fov, aspect, near, far, flag)
+}
+
+/// In place of the perspective setter: its two stack arguments and its return address (the caller)
+/// passed on to [`view_perspective_hooked`], in a frame of its own (the stack on 16 bytes at the call);
+/// rcx and xmm1 to xmm3 untouched.
+#[unsafe(naked)]
+extern "system" fn view_perspective_entry() {
+    core::arch::naked_asm!(
+        "mov rax, [rsp]",
+        "sub rsp, 0x48",
+        "mov r10, [rsp + 0x70]",
+        "mov [rsp + 0x20], r10",
+        "mov r10, [rsp + 0x78]",
+        "mov [rsp + 0x28], r10",
+        "mov [rsp + 0x30], rax",
+        "call {hooked}",
+        "add rsp, 0x48",
+        "ret",
+        hooked = sym view_perspective_hooked,
+    )
+}
+
+/// With a headset (`LARP_VR=1`): detours the viewport's perspective setter, so the frame's view is
+/// made as wide as the headset's (`larp_gpu::vr::view_fov`). Call before the title runs.
+pub fn view_perspective(blake3_hex: &str, base: usize) {
+    if !larp_gpu::vr::wanted() {
+        return;
+    }
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.view_perspective.as_ref()) else {
+        tracing::warn!("hook: none for this build (perspective setter): VR keeps the game's field of view");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code
+    // runs yet; the entry keeps the setter's arguments and stack.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, view_perspective_entry as *const () as usize, &VIEW_PERSPECTIVE)
+    } {
+        Ok(()) => tracing::debug!("hook: the perspective setter at title+{:#x} (VR field of view)", f.rva),
+        Err(e) => tracing::warn!("hook: the perspective setter at title+{:#x} not placed: {e}; VR keeps the game's field of view", f.rva),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's

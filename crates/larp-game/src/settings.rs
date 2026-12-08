@@ -90,7 +90,7 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::Vr(VrOption::Comfort) => Some("0.7"),
             Target::Vr(VrOption::Depth) => Some("1"),
-            Target::Vr(VrOption::Lean) | Target::Vr(VrOption::MenuScreen) => Some("on"),
+            Target::Vr(VrOption::Lean) | Target::Vr(VrOption::MenuScreen) | Target::Vr(VrOption::Wide) => Some("on"),
         }
     }
 
@@ -128,6 +128,8 @@ pub enum VrOption {
     Lean,
     /// Menus, maps and cutscenes on a flat screen: 0 off, 1 on.
     MenuScreen,
+    /// The game's view widened to the headset's: 0 off, 1 on.
+    Wide,
 }
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
@@ -497,6 +499,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("flat", 0.0), c("0.5", 0.5), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("3", 3.0)],
         when: When::Now,
         env: Some("LARP_VR_3D_SCALE"),
+    },
+    Setting {
+        key: "vr_full_view",
+        page: Page::Picture,
+        label: "VR: full field of view",
+        about: "With a headset: the game draws as wide as the headset shows, so the world is live all around your view, not a window. Off: the game's own field of view.",
+        target: Target::Vr(VrOption::Wide),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_VR_FULL_VIEW"),
     },
     Setting {
         key: "vr_lean",
