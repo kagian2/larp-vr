@@ -411,31 +411,34 @@ pub(crate) struct View {
 /// # Safety
 /// `list` is open; `back` is live and in `COPY_SOURCE`; nothing reads the frame `into` until the list has
 /// run.
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn record_present(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
     back: &ID3D12Resource,
     scene: &Scene,
     into: usize,
-    shift: f32,
+    vectors: [f32; 4],
     view: View,
+    paint_world: bool,
 ) -> Option<bool> {
     let passes = passes(device)?;
     let [width, height] = scene.eye;
     let depth = held(&DEPTH);
     let depth = depth.as_ref();
-    let stereo = depth.is_some() && shift > 0.0;
+    let most = vectors[0].hypot(vectors[1]).max(vectors[2].hypot(vectors[3]));
+    let stereo = depth.is_some() && most > 0.0;
 
     let mut words = Words::default();
     let rsz = depth.map_or([1, 1], |d| [d.render[0].max(1), d.render[1].max(1)]);
     words.0[..4].copy_from_slice(&[width, height, rsz[0], rsz[1]]);
-    words.put(4, &[
-        shift,
-        (shift / 0.5).clamp(1.0, width as f32 / 16.0),
+    words.put(4, &vectors);
+    words.put(8, &[
+        (most / 0.5).clamp(1.0, width as f32 / 16.0),
         depth.map_or(0.1, |d| d.planes[0]),
         depth.map_or(1000.0, |d| d.planes[1]),
     ]);
-    words.0[8] = if stereo { 0 } else { F_NO_DEPTH } | if depth.is_some_and(|d| d.inverted) { F_DEPTH_INVERTED } else { 0 };
+    words.0[11] = if stereo { 0 } else { F_NO_DEPTH } | if depth.is_some_and(|d| d.inverted) { F_DEPTH_INVERTED } else { 0 };
     let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
     let depth_view = depth.map_or((None, DXGI_FORMAT_R32_FLOAT), |d| (Some(&d.texture), d.made_for.2));
     let stereo_table =
@@ -455,7 +458,7 @@ pub(crate) unsafe fn record_present(
         list.CopyResource(&scene.picture, back);
         list.ResourceBarrier(&[transition(&scene.picture, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
         passes.run(list, STEREO, &words, stereo_table, [(width * 2).div_ceil(8), height.div_ceil(8)]);
-        if view.tan_h > 0.0 {
+        if paint_world && view.tan_h > 0.0 {
             passes.run(list, WORLD, &world, world_table, [PANO[0].div_ceil(8), PANO[1].div_ceil(8)]);
         }
     }
@@ -489,6 +492,7 @@ pub(crate) unsafe fn record_compose(
     size: [u32; 2],
     dim: f32,
     vignette: f32,
+    screen: bool,
 ) -> Option<()> {
     let passes = passes(device)?;
     let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -505,6 +509,7 @@ pub(crate) unsafe fn record_compose(
         words.0[14] = size[0];
         words.0[15] = size[1];
         words.put(16, &[dim, vignette]);
+        words.0[18] = u32::from(screen);
         // SAFETY: the caller's open list; the scene shared; the output in unordered access.
         unsafe { passes.run(list, COMPOSE, &words, table, [size[0].div_ceil(8), size[1].div_ceil(8)]) };
     }

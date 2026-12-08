@@ -57,6 +57,8 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// One of the headset's options (`larp_gpu::vr`).
+    Vr(VrOption),
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -86,6 +88,9 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::Vr(VrOption::Comfort) => Some("0.7"),
+            Target::Vr(VrOption::Depth) => Some("1"),
+            Target::Vr(VrOption::Lean) | Target::Vr(VrOption::MenuScreen) => Some("on"),
         }
     }
 
@@ -106,9 +111,23 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Vr(_)
             | Target::Language => false,
         }
     }
+}
+
+/// The headset's options (`larp_gpu::vr`), with `LARP_VR=1` only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VrOption {
+    /// How dark the view's edges grow while the stick turns: 0 off to 1.
+    Comfort,
+    /// The 3D depth's strength: 0 flat, 1 life size.
+    Depth,
+    /// Leaning and ducking move the view: 0 off, 1 on.
+    Lean,
+    /// Menus, maps and cutscenes on a flat screen: 0 off, 1 on.
+    MenuScreen,
 }
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
@@ -458,6 +477,46 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "vr_comfort",
+        page: Page::Picture,
+        label: "VR: turning comfort",
+        about: "With a headset: how dark the edges of the view grow while the stick turns you, against motion sickness.",
+        target: Target::Vr(VrOption::Comfort),
+        choices: &[c("off", 0.0), c("0.3", 0.3), c("0.5", 0.5), c("0.7", 0.7), c("1", 1.0)],
+        when: When::Now,
+        env: Some("LARP_VR_COMFORT"),
+    },
+    Setting {
+        key: "vr_depth",
+        page: Page::Picture,
+        label: "VR: 3D depth",
+        about: "With a headset: the strength of the 3D made from the game's depth. 1 is life size; more makes the world look smaller and deeper.",
+        target: Target::Vr(VrOption::Depth),
+        choices: &[c("flat", 0.0), c("0.5", 0.5), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("3", 3.0)],
+        when: When::Now,
+        env: Some("LARP_VR_3D_SCALE"),
+    },
+    Setting {
+        key: "vr_lean",
+        page: Page::Picture,
+        label: "VR: lean and duck",
+        about: "With a headset: moving your head sideways or up and down moves the view a little, as in the world.",
+        target: Target::Vr(VrOption::Lean),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_VR_LEAN"),
+    },
+    Setting {
+        key: "vr_menu_screen",
+        page: Page::Picture,
+        label: "VR: menus on a screen",
+        about: "With a headset: menus, the map and cutscenes show on a flat screen in front of you instead of around you.",
+        target: Target::Vr(VrOption::MenuScreen),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_VR_MENU_SCREEN"),
     },
     Setting {
         key: "scaling_mode",

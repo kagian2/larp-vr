@@ -65,25 +65,55 @@ fn parse_in(value: Option<&str>, range: std::ops::RangeInclusive<f32>) -> Option
 static WANTED: LazyLock<bool> = LazyLock::new(|| parse_on(env("LARP_VR").as_deref(), false));
 static PITCH: LazyLock<bool> = LazyLock::new(|| parse_on(env("LARP_VR_PITCH").as_deref(), true));
 static STEREO: LazyLock<bool> = LazyLock::new(|| parse_on(env("LARP_VR_3D").as_deref(), true));
-static WORLD_SCALE: LazyLock<f32> =
-    LazyLock::new(|| parse_in(env("LARP_VR_3D_SCALE").as_deref(), 0.0..=20.0).unwrap_or(1.0));
 static FOV_OVERRIDE: LazyLock<Option<f32>> = LazyLock::new(|| parse_in(env("LARP_VR_FOV").as_deref(), 10.0..=150.0));
 static RES_SCALE: LazyLock<f32> = LazyLock::new(|| parse_in(env("LARP_VR_RES").as_deref(), 0.3..=2.0).unwrap_or(1.0));
 static DIM: LazyLock<f32> = LazyLock::new(|| parse_in(env("LARP_VR_WORLD_DIM").as_deref(), 0.0..=1.0).unwrap_or(0.85));
-/// How dark the edges of the view grow while the stick turns the player (`LARP_VR_COMFORT`, 0-1; 0 off).
-static COMFORT: LazyLock<f32> = LazyLock::new(|| match env("LARP_VR_COMFORT").as_deref() {
-    Some(v) if !parse_on(Some(v), true) => 0.0,
-    v => parse_in(v, 0.0..=1.0).unwrap_or(0.7),
-});
+
+/// The options the settings menu changes while the game runs (`larp_hle::settings`, F10; their variables
+/// `LARP_VR_COMFORT`, `LARP_VR_3D_SCALE`, `LARP_VR_LEAN`, `LARP_VR_MENU_SCREEN` go through it): how dark the
+/// view's edges grow while the stick turns (0-1), the depth's strength (1 life size; 0 flat), whether
+/// leaning moves the view, and whether menus show on a flat screen. Floats as bits.
+static COMFORT: AtomicU32 = AtomicU32::new(0x3F33_3333); // 0.7
+static DEPTH_SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0
+static LEAN_ON: AtomicBool = AtomicBool::new(true);
+static MENU_SCREEN: AtomicBool = AtomicBool::new(true);
+
+fn comfort_strength() -> f32 {
+    f32::from_bits(COMFORT.load(Ordering::Relaxed))
+}
+
+fn depth_scale() -> f32 {
+    f32::from_bits(DEPTH_SCALE.load(Ordering::Relaxed))
+}
+
+/// The settings' turning comfort (`None`: its default).
+pub fn ask_comfort(value: Option<f32>) {
+    COMFORT.store(value.filter(|v| v.is_finite()).map_or(0.7, |v| v.clamp(0.0, 1.0)).to_bits(), Ordering::Relaxed);
+}
+
+/// The settings' depth strength (`None`: its default).
+pub fn ask_depth(value: Option<f32>) {
+    DEPTH_SCALE.store(value.filter(|v| v.is_finite()).map_or(1.0, |v| v.clamp(0.0, 20.0)).to_bits(), Ordering::Relaxed);
+}
+
+/// The settings' lean switch (`None`: on).
+pub fn ask_lean(on: Option<bool>) {
+    LEAN_ON.store(on.unwrap_or(true), Ordering::Relaxed);
+}
+
+/// The settings' menu-screen switch (`None`: on).
+pub fn ask_menu_screen(on: Option<bool>) {
+    MENU_SCREEN.store(on.unwrap_or(true), Ordering::Relaxed);
+}
 
 /// Whether VR was asked for (`LARP_VR=1`).
 pub fn wanted() -> bool {
     *WANTED
 }
 
-/// Whether the eyes get stereo 3D (`LARP_VR=1`, `LARP_VR_3D` not off).
+/// Whether the eyes get stereo 3D (`LARP_VR=1`, `LARP_VR_3D` not off, a depth strength above 0).
 pub(crate) fn stereo_wanted() -> bool {
-    *WANTED && *STEREO
+    *WANTED && *STEREO && depth_scale() > 0.0
 }
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -141,6 +171,41 @@ fn camera_angles(matrix: &[[f32; 4]; 4]) -> Option<(f32, f32)> {
     Some((f[1].atan2(f[0]), f[2].clamp(-1.0, 1.0).asin()))
 }
 
+/// Per eye (left, right), how far a point 1 m away moves in the picture, in pixels (x right, y down): the
+/// eye's side of the camera (half `ipd` times `scale`; `None`: no stereo) and the head's `lean` (meters,
+/// right and up; times `scale`, or 1 when flat) seen from a camera of `focal` pixels.
+fn eye_vectors(focal: f32, ipd: Option<f32>, scale: f32, lean: [f32; 2]) -> [f32; 4] {
+    let half = ipd.map_or(0.0, |ipd| 0.5 * ipd * scale);
+    let world = if scale > 0.0 { scale } else { 1.0 };
+    let (lx, ly) = (lean[0] * world, lean[1] * world);
+    [(half - lx) * focal, ly * focal, (-half - lx) * focal, ly * focal]
+}
+
+/// The neck's place (the eyes' middle less a neck of 8 cm back and 7.5 cm down, turned with the head),
+/// so that turning the head is no lean.
+fn neck(pose: xr::Posef) -> [f32; 3] {
+    let e = rotate(pose.orientation, [0.0, 0.075, -0.08]);
+    let p = pose.position;
+    [p.x - e[0], p.y - e[1], p.z - e[2]]
+}
+
+/// The lean (meters, right and up in the head's own heading, at most 35 cm) of the neck at `pose` from
+/// where it rests, which follows it slowly (half in about 15 s of `dt` steps) and starts there.
+fn lean_of(rest: &mut Option<[f32; 3]>, pose: xr::Posef, dt: f32) -> [f32; 2] {
+    let n = neck(pose);
+    let r = rest.get_or_insert(n);
+    let k = (dt / 20.0).min(1.0);
+    for i in 0..3 {
+        r[i] += (n[i] - r[i]) * k;
+    }
+    let d = [n[0] - r[0], n[1] - r[1], n[2] - r[2]];
+    let (yaw, _) = yaw_pitch(pose.orientation);
+    // The head's right, level: Ry(yaw) (1, 0, 0).
+    let right = [yaw.cos(), 0.0, -yaw.sin()];
+    let x = d[0] * right[0] + d[2] * right[2];
+    [x.clamp(-0.35, 0.35), d[1].clamp(-0.35, 0.35)]
+}
+
 // ----------------------------------------------------------- head state --
 
 #[derive(Clone, Copy, Default)]
@@ -156,6 +221,14 @@ static RECENTRED: AtomicBool = AtomicBool::new(false);
 /// The head's yaw and pitch last given to the title, and the yaws given before (newest first).
 static GIVEN: Mutex<Option<(f32, f32)>> = Mutex::new(None);
 static GIVEN_YAWS: Mutex<VecDeque<(f32, f32)>> = Mutex::new(VecDeque::new());
+/// When the title last asked for the head (us; 0: never). Not asked for a while: a menu, the map, a
+/// cutscene or a loading screen, which the headset shows on a flat screen.
+static LAST_TAKE_US: AtomicU64 = AtomicU64::new(0);
+const MENU_AFTER_US: u64 = 300_000;
+/// The head's lean (meters, right and up, in the head's own heading) from where it rests, as bits.
+static LEAN: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+/// Where the flat screen stands in the room (its yaw), while it shows.
+static SCREEN_YAW: Mutex<Option<f32>> = Mutex::new(None);
 
 /// The change of the head's yaw and pitch (radians; yaw left and pitch up positive) since the last call,
 /// for the title's camera; `None` while the headset is not tracking. `fresh`: the camera was not asked for
@@ -164,6 +237,7 @@ static GIVEN_YAWS: Mutex<VecDeque<(f32, f32)>> = Mutex::new(VecDeque::new());
 /// does not drift from where the head looks.
 pub fn take_head_delta(fresh: bool, hold_pitch: bool) -> Option<(f32, f32)> {
     let head = (*held(&HEAD))?;
+    LAST_TAKE_US.store(now_us(), Ordering::Relaxed);
     let mut given = held(&GIVEN);
     let recentred = RECENTRED.swap(false, Ordering::AcqRel);
     let delta = match *given {
@@ -235,6 +309,16 @@ impl Calibration {
         pitch_error: None,
         told: false,
     };
+
+    /// The room turned by `jump` (the runtime recentred): every yaw of the room's is moved with it.
+    fn recentred(&mut self, jump: f32) {
+        self.offset = wrap(self.offset - jump);
+        for row in &mut self.last {
+            for o in row {
+                *o = wrap(*o - jump);
+            }
+        }
+    }
 
     /// The head's pitch less the camera's at the last camera read, once the title's pitch is known to
     /// follow the head's (taken once).
@@ -323,6 +407,24 @@ fn frame_view(aspect: f32) -> (View, f32) {
     (View { yaw, pitch: if *PITCH { pitch } else { 0.0 }, tan_h, tan_v }, 0.0)
 }
 
+/// Whether the headset shows the game on a flat screen now: the title has not asked for the head lately.
+fn menu_now() -> bool {
+    MENU_SCREEN.load(Ordering::Relaxed) && now_us().saturating_sub(LAST_TAKE_US.load(Ordering::Relaxed)) > MENU_AFTER_US
+}
+
+/// The flat screen's view, in the room's directions: where the head looked when it came up, level, about
+/// 76 degrees wide; `None` while the game shows around the player.
+fn screen_view(aspect: f32) -> Option<View> {
+    let mut screen = held(&SCREEN_YAW);
+    if !menu_now() {
+        *screen = None;
+        return None;
+    }
+    let yaw = *screen.get_or_insert_with(|| held(&HEAD).map_or(0.0, |h| h.yaw));
+    let tan_h = 0.78f32;
+    Some(View { yaw, pitch: 0.0, tan_h, tan_v: tan_h / aspect.max(0.1) })
+}
+
 // ------------------------------------------------------------- the scene --
 
 /// A frame the present finished: the scene it is in, which of its two frames, where it looked, the room's
@@ -333,6 +435,8 @@ struct Published {
     frame: usize,
     view: View,
     offset: f32,
+    /// The frame is the flat screen's (its view in the room's directions).
+    screen: bool,
     written: u64,
 }
 
@@ -369,6 +473,7 @@ pub(crate) struct Mirror {
     frame: usize,
     view: View,
     offset: f32,
+    screen: bool,
     /// [`record`] wrote the frame.
     recorded: bool,
 }
@@ -407,8 +512,10 @@ pub(crate) fn mirror_begin(
             tracing::warn!(format = format.0, "vr: the picture is not 8-bit SDR; colors in the headset may be off (turn HDR off)");
         }
     }
-    let (view, offset) = frame_view(width as f32 / height.max(1) as f32);
-    Some(Mirror { scene, frame, view, offset, recorded: false })
+    let aspect = width as f32 / height.max(1) as f32;
+    let (view, offset) = frame_view(aspect);
+    let (view, screen) = screen_view(aspect).map_or((view, false), |v| (v, true));
+    Some(Mirror { scene, frame, view, offset, screen, recorded: false })
 }
 
 /// Records the present's passes on `list` from `back` (in `COPY_SOURCE`, left so).
@@ -417,19 +524,21 @@ pub(crate) fn mirror_begin(
 /// `list` is open and is submitted to the queue of [`mirror_begin`] before [`mirror_end`].
 pub(crate) unsafe fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, mirror: &mut Mirror) {
     let height = mirror.scene.eye[1] as f32;
-    // Half the eyes' distance times the focal length in pixels: a point at z meters moves shift / z.
-    let shift = if stereo_wanted() {
-        let ipd = f32::from_bits(IPD.load(Ordering::Relaxed));
-        0.5 * ipd * *WORLD_SCALE * (height * 0.5 / mirror.view.tan_v.max(1e-3))
+    let vectors = if mirror.screen {
+        [0.0; 4]
     } else {
-        0.0
+        let focal = height * 0.5 / mirror.view.tan_v.max(1e-3);
+        let lean = if LEAN_ON.load(Ordering::Relaxed) { LEAN.each_ref().map(|l| f32::from_bits(l.load(Ordering::Relaxed))) } else { [0.0; 2] };
+        eye_vectors(focal, stereo_wanted().then(|| f32::from_bits(IPD.load(Ordering::Relaxed))), depth_scale(), lean)
     };
     // SAFETY: the caller's open list; the frame not read until the list has run (`mirror_begin`'s wait).
-    let done = unsafe { crate::vrstereo::record_present(device, list, back, &mirror.scene, mirror.frame, shift, mirror.view) };
+    let done = unsafe {
+        crate::vrstereo::record_present(device, list, back, &mirror.scene, mirror.frame, vectors, mirror.view, !mirror.screen)
+    };
     mirror.recorded = done.is_some();
     static ONCE: AtomicBool = AtomicBool::new(false);
-    if done == Some(true) && !ONCE.swap(true, Ordering::Relaxed) {
-        tracing::info!(shift, "vr: stereo 3D from the title's depth");
+    if done == Some(true) && stereo_wanted() && !ONCE.swap(true, Ordering::Relaxed) {
+        tracing::info!(?vectors, "vr: stereo 3D from the title's depth");
         println!("vr             stereo 3D from the game's depth");
     }
 }
@@ -446,7 +555,14 @@ pub(crate) fn mirror_end(queue: &ID3D12CommandQueue, mirror: Mirror) {
         return;
     }
     *held(&PUBLISHED) =
-        Some(Published { scene: mirror.scene, frame: mirror.frame, view: mirror.view, offset: mirror.offset, written: value });
+        Some(Published {
+            scene: mirror.scene,
+            frame: mirror.frame,
+            view: mirror.view,
+            offset: mirror.offset,
+            screen: mirror.screen,
+            written: value,
+        });
 }
 
 // --------------------------------------------------------------- session --
@@ -640,7 +756,7 @@ fn run(device: &ID3D12Device) -> Result<(), String> {
         "vr             on: {runtime}; {}x{} per eye, {}, pitch {}",
         eye[0],
         eye[1],
-        if *STEREO { format!("stereo 3D x{}", *WORLD_SCALE) } else { "no stereo".into() },
+        if *STEREO { format!("stereo 3D x{}", depth_scale()) } else { "no stereo".into() },
         if *PITCH { "tracked" } else { "off" }
     );
 
@@ -648,6 +764,8 @@ fn run(device: &ID3D12Device) -> Result<(), String> {
     let mut running = false;
     // The last offset, when (us), and the vignette's strength.
     let mut comfort = (0.0f32, now_us(), 0.0f32);
+    // Where the neck rests in the room (the lean is measured from it; it follows slowly).
+    let mut rest: Option<[f32; 3]> = None;
     loop {
         while let Some(event) = instance.poll_event(&mut events).map_err(|e| format!("events: {e}"))? {
             match event {
@@ -664,7 +782,29 @@ fn run(device: &ID3D12Device) -> Result<(), String> {
                     xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => return Ok(()),
                     _ => {}
                 },
-                xr::Event::ReferenceSpaceChangePending(_) => RECENTRED.store(true, Ordering::Release),
+                xr::Event::ReferenceSpaceChangePending(change) => {
+                    RECENTRED.store(true, Ordering::Release);
+                    rest = None;
+                    if change.pose_valid() {
+                        // The new room's yaw is the old one's less the turn between them.
+                        let jump = yaw_pitch(change.pose_in_previous_space().orientation).0;
+                        held(&CALIBRATION).recentred(jump);
+                        for g in held(&GIVEN_YAWS).iter_mut() {
+                            g.0 = wrap(g.0 - jump);
+                        }
+                        if let Some(y) = held(&SCREEN_YAW).as_mut() {
+                            *y = wrap(*y - jump);
+                        }
+                        if let Some(p) = held(&PUBLISHED).as_mut() {
+                            p.offset = wrap(p.offset - jump);
+                            if p.screen {
+                                p.view.yaw = wrap(p.view.yaw - jump);
+                            }
+                        }
+                        comfort.0 = wrap(comfort.0 - jump);
+                    }
+                    tracing::info!("vr: recentred");
+                }
                 xr::Event::InstanceLossPending(_) => return Ok(()),
                 _ => {}
             }
@@ -677,14 +817,20 @@ fn run(device: &ID3D12Device) -> Result<(), String> {
         let state = waiter.wait().map_err(|e| format!("wait frame: {e}"))?;
         stream.begin().map_err(|e| format!("begin frame: {e}"))?;
         let time = state.predicted_display_time;
-        *held(&HEAD) = view_space
+        let location = view_space
             .locate(&local, time)
             .ok()
-            .filter(|l| l.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID))
-            .map(|l| {
-                let (yaw, pitch) = yaw_pitch(l.pose.orientation);
-                Head { yaw, pitch }
-            });
+            .filter(|l| l.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID));
+        *held(&HEAD) = location.map(|l| {
+            let (yaw, pitch) = yaw_pitch(l.pose.orientation);
+            Head { yaw, pitch }
+        });
+        if let Some(l) = location.filter(|l| l.location_flags.contains(xr::SpaceLocationFlags::POSITION_VALID)) {
+            let lean = lean_of(&mut rest, l.pose, 1.0 / 90.0);
+            for (a, v) in LEAN.iter().zip(lean) {
+                a.store(v.to_bits(), Ordering::Relaxed);
+            }
+        }
         let located = session
             .locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, time, &local)
             .ok()
@@ -726,7 +872,7 @@ fn run(device: &ID3D12Device) -> Result<(), String> {
         let now = now_us();
         let dt = (now.saturating_sub(comfort.1) as f32 * 1e-6).clamp(1e-4, 0.1);
         let rate = wrap(published.offset - comfort.0).abs() / dt;
-        let target = *COMFORT * ((rate - 0.25) / 1.0).clamp(0.0, 1.0);
+        let target = if published.screen { 0.0 } else { comfort_strength() * ((rate - 0.25) / 1.0).clamp(0.0, 1.0) };
         comfort.2 += (target - comfort.2) * if target > comfort.2 { (dt * 12.0).min(1.0) } else { (dt * 3.0).min(1.0) };
         comfort.0 = published.offset;
         comfort.1 = now;
@@ -745,6 +891,7 @@ fn run(device: &ID3D12Device) -> Result<(), String> {
                 eye,
                 *DIM,
                 comfort.2,
+                published.screen,
             )
             .ok_or("the headset's passes")?;
             list.ResourceBarrier(&[
@@ -801,6 +948,39 @@ mod tests {
         assert!(close(f[0], -1.0) && close(f[2], 0.0));
         let f = rotate(from_yaw_pitch(0.0, 0.3), [0.0, 0.0, -1.0]);
         assert!(f[1] > 0.0);
+    }
+
+    #[test]
+    fn leaning_moves_near_things_against_the_head_and_turning_is_no_lean() {
+        // Left eye of a 64 mm pair, life size, focal 1000 px: a point 1 m away moves 32 px right.
+        let v = eye_vectors(1000.0, Some(0.064), 1.0, [0.0, 0.0]);
+        assert!(close(v[0], 32.0) && close(v[2], -32.0) && close(v[1], 0.0));
+        // Leaning 10 cm right moves near things left in both eyes; rising moves them down.
+        let v = eye_vectors(1000.0, None, 1.0, [0.1, 0.05]);
+        assert!(close(v[0], -100.0) && close(v[2], -100.0) && close(v[1], 50.0) && close(v[3], 50.0));
+
+        let mut rest = None;
+        let at = |q: xr::Quaternionf, p: [f32; 3]| {
+            let e = rotate(q, [0.0, 0.075, -0.08]);
+            xr::Posef { orientation: q, position: xr::Vector3f { x: p[0] + e[0], y: p[1] + e[1], z: p[2] + e[2] } }
+        };
+        let straight = from_yaw_pitch(0.0, 0.0);
+        assert_eq!(lean_of(&mut rest, at(straight, [0.0, 1.2, 0.0]), 0.0), [0.0, 0.0]);
+        // The head turned about the neck: no lean.
+        let turned = lean_of(&mut rest, at(from_yaw_pitch(1.2, -0.3), [0.0, 1.2, 0.0]), 0.0);
+        assert!(close(turned[0], 0.0) && close(turned[1], 0.0), "{turned:?}");
+        // Facing left (yaw +90 degrees), a step toward -Z is a lean to the right.
+        let side = lean_of(&mut rest, at(from_yaw_pitch(std::f32::consts::FRAC_PI_2, 0.0), [0.0, 1.2, -0.1]), 0.0);
+        assert!(close(side[0], 0.1) && close(side[1], 0.0), "{side:?}");
+    }
+
+    #[test]
+    fn recentring_moves_the_offset_with_the_room() {
+        let mut c = Calibration::NEW;
+        c.offset = 0.5;
+        c.last[0][1] = 0.5;
+        c.recentred(0.2);
+        assert!(close(c.offset, 0.3) && close(c.last[0][1], 0.3));
     }
 
     #[test]

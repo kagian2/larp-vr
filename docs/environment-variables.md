@@ -104,6 +104,10 @@ How it works: head turns drive the game's camera 1:1 (look behind you and the ca
 | `LARP_VR_RES` | `0.3`–`2` | `1` | Headset resolution, times the runtime's recommended. |
 | `LARP_VR_WORLD_DIM` | `0`–`1` | `0.85` | Brightness of the remembered surroundings (outside the current frame). |
 | `LARP_VR_COMFORT` | `0`–`1` / `off` | `0.7` | How dark the view's edges grow while the stick turns the player (a comfort tunnel). |
+| `LARP_VR_LEAN` | `0` / `1` | `1` | Leaning and ducking move the view (parallax from the game's depth). |
+| `LARP_VR_MENU_SCREEN` | `0` / `1` | `1` | Menus, the map, cutscenes and loading show on a flat screen in front of you. |
+
+`LARP_VR_COMFORT`, `LARP_VR_3D_SCALE`, `LARP_VR_LEAN` and `LARP_VR_MENU_SCREEN` are also the F10 menu's VR options (`vr_comfort`, `vr_depth`, `vr_lean`, `vr_menu_screen`), changed live; the variable, when set, wins over the menu's saved value. Recentring (holding the Quest's Oculus button) re-aligns the game without turning the camera.
 
 First person in VR is the layer's own `LARP_FIRST_PERSON=1` (or F7). While it is on, the camera's pitch is also held to the head's once the game's pitch is seen to follow it.
 | `LARP_VR_FOV` | degrees `10`–`150` | the game's own with DLSS/FSR on (else `55`) | The game's vertical field of view, where the upscaler does not give it. |
